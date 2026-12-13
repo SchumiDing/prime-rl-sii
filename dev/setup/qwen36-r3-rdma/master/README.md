@@ -9,6 +9,8 @@ router when `master` is absent.
 
 ## Build and launch
 
+The [Mooncake Master source and build script](../../../../3rdparty/mooncake/) live in this repository. The experiment build script forwards to that directory.
+
 Use a CPU build host with the [Mooncake build dependencies](https://github.com/kvcache-ai/Mooncake/blob/v0.3.10.post2/dependencies.sh),
 including CMake, the Python development library, GCC and RDMA development headers.
 Run from the Prime-RL checkout. The output directory must be new. Keep the build
@@ -18,7 +20,7 @@ without changing the checkout or installing into the system prefix.
 ```bash
 experiment=$PWD/dev/setup/qwen36-r3-rdma
 git clone --branch v0.3.10.post2 --recurse-submodules https://github.com/kvcache-ai/Mooncake.git /tmp/mooncake-src
-bash "$experiment/master/build.sh" /tmp/mooncake-src /tmp/mooncake-r3
+bash 3rdparty/mooncake/build.sh /tmp/mooncake-src /tmp/mooncake-r3
 export R3_MASTER_BIN=/tmp/mooncake-r3/build/mooncake-store/src/mooncake_master
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 (umask 077 && head -c 32 /dev/urandom > /private/job/relay.key)
