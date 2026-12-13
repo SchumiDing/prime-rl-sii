@@ -197,6 +197,57 @@ Set `"compression":"zstd"` in a producer's `PRL_R3_CONFIG`. Default `"none"` ena
 
 Each stage is cut in token space first. The producer concatenates independent frames into one registration, using compressed sizes for routing and registration. The trainer fetches each intersecting frame, checks its length and checksum, decompresses and selects the requested bytes. Packed boundaries can cause duplicate frame transfers. Retained checkpoint bytes are restored in original token and layer order.
 
+### Parallel compression
+
+Set the following fields in the writer's `PRL_R3_CONFIG` to use four compression workers.
+
+```json
+{"compression":"zstd","zstd_workers":4}
+```
+
+The default is one, which runs inline on each calling thread. Larger values create
+one shared thread pool per Writer. Each sample submits at most that many contiguous
+groups of frames. A single frame always runs inline. Each thread reuses a native
+Zstd context and ends each chunk with `FLUSH_FRAME`. Results are concatenated in
+input order before placement. Readers, checksums, per-frame size validation and
+the manifest format stay unchanged. The `compression_cpu` counter sums caller
+and worker CPU seconds. It can exceed elapsed time.
+
+Budget workers across all writers on a host. With three writers, four workers
+each can use up to twelve compression threads for split samples. Start with one
+if many producers already compress different samples concurrently. Larger thread
+counts also require space for independent compression contexts. The outer pool
+handles parallelism, with no nested Zstd worker pool.
+
+Both `bench_r3.py --zstd` and `bench_master.py --compression zstd` accept
+`--zstd-workers`. Run `bench_zstd_workers.py` on a CPU worker to isolate encoding.
+It times the same 384 Ki-token sample at CP32, verifies each output against
+one-shot compression, and reports medians after one warmup at each setting.
+With the optional `zstandard` C extension installed, pass `--native` to also
+time its `multi_compress_to_buffer` API. The benchmark validates that output
+by decoding each frame with pyzstd. The two bindings can bundle different
+versions of libzstd.
+
+[CPU worker timings](zstd-worker-results.json) for a single 120 MiB synthetic
+sample on a 20-CPU machine. Values are median milliseconds across five measured
+encodes including concatenation, excluding sample generation and digest checks.
+The worker columns use pyzstd 0.19.1 with libzstd 1.6.0. The native batch
+control uses zstandard 0.25.0 with libzstd 1.5.7.
+
+| Frames | Original serial | 1 worker | 2 workers | 4 workers | 8 workers | 16 workers | Native batch, 4 threads |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 565.27 | 573.54 | 392.25 | 260.64 | 200.37 | 146.07 | 259.52 |
+| 128 | 565.39 | 563.68 | 389.40 | 261.24 | 185.68 | 144.59 | 255.62 |
+| 512 | 633.94 | 633.39 | 431.57 | 286.38 | 202.97 | 142.90 | 278.80 |
+
+At 128 frames, four workers reduced elapsed time by 54% and increased aggregate
+CPU time from 565 to 902 ms. Sixteen workers consumed 1,417 ms of CPU. The
+[512-sample replay](master/README.md#parallel-zstd-in-the-writer) used four
+workers per writer and reduced publication time from 117.49 to 89.86 seconds.
+Only the benchmark imports the alternative binding.
+
+### Multi-host replay
+
 Repeat the variable-length procedure with the same documents and shared reference cache. Use a fresh folder for each run. The `direct` control only runs at 2N. Compare the plan digest to the corresponding uncompressed run.
 
 ```bash

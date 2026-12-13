@@ -130,3 +130,25 @@ Each run verified all 32,768 independent SHA-256 slices. Master reservations and
 worker registrations both returned to zero. Codec and split count both vary
 between rows. These observations establish capacity handling and correctness.
 They do not isolate compression performance or estimate a WAN speedup.
+
+### Parallel Zstd in the writer
+
+The [worker-count comparison](../zstd-worker-results.json) replays the 512-document
+Zstd 4N case twice on the same 20-CPU host. This is a separate allocation from the
+capacity experiment above. Use the original writer at `fb7972c4` for the first
+command and the parallel writer for the second.
+
+```bash
+uv run --no-sync python "$experiment/bench_master.py" --binary "$R3_MASTER_BIN" --compression zstd --multiplier 4
+uv run --no-sync python "$experiment/bench_master.py" --binary "$R3_MASTER_BIN" --compression zstd --multiplier 4 --zstd-workers 4
+```
+
+| Writer | Publish (s) | Consume (s) | Encoded bytes | Verified slices |
+|---|---:|---:|---:|---:|
+| One-shot serial compression within each sample | 117.49 | 182.77 | 17,960,525,207 | 32,768 |
+| Four shared compression workers per writer | 89.86 | 174.05 | 17,960,525,207 | 32,768 |
+
+There were four concurrent sample producers in both runs and three writer
+instances. Parallel encoding with reusable contexts reduced publication time
+by 23.5% in this pair. Read code was unchanged. The observed read time varies
+across hosts and trials. Both runs released all registrations and tickets.

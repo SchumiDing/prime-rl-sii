@@ -47,6 +47,7 @@ def replay(cfg, key, args):
                 target="train",
                 capacity_mib=28672,
                 compression=args.compression,
+                zstd_workers=args.zstd_workers,
                 chunks_per_cp=args.multiplier,
             )
         )
@@ -60,6 +61,7 @@ def replay(cfg, key, args):
         samples=args.samples,
         cp=32,
         codec=args.compression,
+        zstd_workers=args.zstd_workers,
         multiplier=args.multiplier,
         raw_bytes=sum(tokens) * 320,
         relay_limit=staging.capacity,
@@ -89,6 +91,7 @@ def replay(cfg, key, args):
         with ThreadPoolExecutor(4) as ex:
             records = dict(ex.map(produce, order))
         stats["publish_s"] = time.perf_counter() - start
+        stats["compression_cpu_s"] = sum(w.compression_cpu for w in writers)
         stats["encoded_bytes"] = sum(w.publisher.pool.used for w in writers)
         stats["relay_bytes"] = staging.used
         stats["slow_chunks"] = sum(len(r[1]["placed"]) for i, r in records.items() if i % 3 == 2)
@@ -128,6 +131,7 @@ def main():
     parser.add_argument("--relay-mib", type=int, default=1024)
     parser.add_argument("--compression", choices=["none", "zstd"], default="none")
     parser.add_argument("--multiplier", type=int, default=2)
+    parser.add_argument("--zstd-workers", type=int, default=1, help="compression workers shared by one writer")
     args = parser.parse_args()
     os.environ["PRL_NODE_IP"] = IP
     with tempfile.TemporaryDirectory() as folder:

@@ -144,3 +144,48 @@ def test_broadcast_reserves_shared_prefix_once_and_excludes_full_relays():
     with pytest.raises(ValueError, match="no route"):
         router.broadcast("t", ["a", "missing"], size)
     assert ("t", "a") not in router.available
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_shared_zstd_frames_match_one_shot_across_samples(workers):
+    import pyzstd
+
+    from prime_rl.transports.r3p2p.runtime import FrameCompressor, decode_frame
+
+    encoder = FrameCompressor(workers)
+    options = {pyzstd.CParameter.compressionLevel: 1, pyzstd.CParameter.checksumFlag: 1}
+
+    def check(seed):
+        data = np.random.default_rng(seed).integers(256, size=256 * 1024 + seed, dtype=np.uint8)
+        cuts = [0, len(data)] if seed == 0 else [0, 3, 257, 8192, 145000, len(data)]
+        ranges = [(a, b - a, f"train{i % 2}") for i, (a, b) in enumerate(zip(cuts, cuts[1:]))]
+        encoded, manifest, cpu = encoder.encode(data, iter(ranges))
+        assert cpu >= 0
+        cursor = 0
+        for (offset, length, target), (a, size, site) in zip(manifest, ranges, strict=True):
+            assert offset == cursor and target == site
+            raw = data[a : a + size].tobytes()
+            frame = encoded[offset : offset + length].tobytes()
+            assert frame == pyzstd.compress(raw, options)
+            assert decode_frame(frame, size) == raw
+            cursor += length
+        assert cursor == len(encoded)
+        bad = bytearray(frame)
+        bad[-1] ^= 1
+        with pytest.raises(pyzstd.ZstdError):
+            decode_frame(bad, size)
+
+    try:
+        with ThreadPoolExecutor(3) as producers:
+            list(producers.map(check, range(9)))
+    finally:
+        if encoder.pool:
+            encoder.pool.shutdown()
+
+
+@pytest.mark.parametrize("workers", [0, -1, True, 1.5])
+def test_invalid_zstd_workers(workers):
+    from prime_rl.transports.r3p2p.runtime import FrameCompressor
+
+    with pytest.raises(ValueError, match="zstd_workers"):
+        FrameCompressor(workers)

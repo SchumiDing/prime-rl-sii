@@ -428,6 +428,7 @@ def consume(args, pool, start):
             chunks_per_cp=0 if args.unchunked else args.chunks_per_cp,
             manifest_bytes=sum(r["metadata_bytes"] for r in values),
             compression="zstd" if args.zstd else "none",
+            zstd_workers=args.zstd_workers,
             encoded_bytes=sum(sum(r["frame_bytes"]) for r in values) if args.zstd else sum(args.lengths) * 320,
             **stats,
             cp=args.cp,
@@ -465,6 +466,7 @@ def main(args):
             target="train",
             capacity_mib=65536,
             compression="zstd" if args.zstd else "none",
+            zstd_workers=args.zstd_workers,
             engines=args.engines,
             cp=1 if args.unchunked else args.cp,
             chunks_per_cp=1 if args.unchunked else args.chunks_per_cp,
@@ -532,6 +534,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--unchunked", action="store_true", help="one physical R3 range per document, preserving consumer CP"
     )
+    parser.add_argument("--zstd-workers", type=int, default=1, help="compression workers shared by one writer")
     args = parser.parse_args()
     if args.unchunked and (not args.four_docs or "whole-zigzag" in args.modes):
         parser.error("use --four-docs and omit whole-zigzag for one range per document")

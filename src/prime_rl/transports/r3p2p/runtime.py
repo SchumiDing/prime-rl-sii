@@ -8,6 +8,7 @@ import os
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 
@@ -45,20 +46,60 @@ def secret(cfg):
     return Path(cfg["secret_file"]).read_bytes() if cfg.get("peers") or cfg.get("master") else b""
 
 
-def compress_frames(data, ranges):
-    """One checksummed frame per logical range, concatenated into a single registration."""
-    import pyzstd
+class FrameCompressor:
+    """One native context per thread, with a shared worker limit across concurrent puts."""
 
-    options = {pyzstd.CParameter.compressionLevel: 1, pyzstd.CParameter.checksumFlag: 1}
-    parts, encoded = [], []
-    raw = memoryview(data).cast("B")
-    cursor = 0
-    for offset, size, destination in ranges:
-        frame = pyzstd.compress(raw[offset : offset + size], options)
-        parts.append(frame)
-        encoded.append((cursor, len(frame), destination))
-        cursor += len(frame)
-    return np.frombuffer(b"".join(parts), np.uint8), encoded
+    def __init__(self, workers=1):
+        if type(workers) is not int or workers < 1:
+            raise ValueError("zstd_workers must be a positive integer")
+        self.workers = workers
+        self.pool = ThreadPoolExecutor(workers, thread_name_prefix="r3-zstd") if workers > 1 else None
+        self.local = threading.local()
+
+    def _group(self, raw, ranges):
+        import pyzstd
+
+        start = time.thread_time()
+        if not hasattr(self.local, "encoder"):
+            self.local.encoder = pyzstd.ZstdCompressor(
+                {pyzstd.CParameter.compressionLevel: 1, pyzstd.CParameter.checksumFlag: 1}
+            )
+        encoder = self.local.encoder
+        frames = [
+            encoder.compress(raw[offset : offset + size], pyzstd.ZstdCompressor.FLUSH_FRAME)
+            for offset, size, _ in ranges
+        ]
+        return frames, time.thread_time() - start
+
+    def encode(self, data, ranges):
+        start = time.thread_time()
+        raw = memoryview(data).cast("B")
+        ranges = list(ranges)
+        worker_cpu = 0.0
+        if self.pool is None or len(ranges) < 2:
+            parts, _ = self._group(raw, ranges)
+        else:
+            # Group adjacent chunks to bound the number of futures per sample.
+            stride = (len(ranges) + self.workers - 1) // self.workers
+            jobs = [self.pool.submit(self._group, raw, ranges[i : i + stride]) for i in range(0, len(ranges), stride)]
+            parts = []
+            for job in jobs:
+                frames, elapsed = job.result()
+                parts.extend(frames)
+                worker_cpu += elapsed
+        encoded = []
+        cursor = 0
+        for frame, (_, _, destination) in zip(parts, ranges, strict=True):
+            encoded.append((cursor, len(frame), destination))
+            cursor += len(frame)
+        buf = np.frombuffer(b"".join(parts), np.uint8)
+        return buf, encoded, worker_cpu + time.thread_time() - start
+
+
+def compress_frames(data, ranges):
+    """Encode one standalone batch without starting background workers."""
+    buf, encoded, _ = FrameCompressor().encode(data, ranges)
+    return buf, encoded
 
 
 def decode_frame(frame, expected):
@@ -79,6 +120,7 @@ class Writer:
         self.codec = cfg.get("compression", "none")
         if self.codec not in ("none", "zstd"):
             raise ValueError("unknown R3 compression")
+        self.compressor = FrameCompressor(cfg.get("zstd_workers", 1)) if self.codec == "zstd" else None
         self.compression_cpu = 0.0
         self._stats_lock = threading.Lock()
         self.chunks_per_cp = cfg.get("chunks_per_cp", 2)
@@ -101,11 +143,10 @@ class Writer:
         data = array.view(np.uint8) if stages == [list(range(layers))] else layout.pack(array)
         targets = self.target if isinstance(self.target, list) else [self.target] * len(stages)
         ranges = blocks(layout, targets)
-        if self.codec == "zstd":
-            start = time.thread_time()
-            data, ranges = compress_frames(data, ranges)
+        if self.compressor is not None:
+            data, ranges, cpu = self.compressor.encode(data, ranges)
             with self._stats_lock:
-                self.compression_cpu += time.thread_time() - start
+                self.compression_cpu += cpu
         key, leases, original, placed = self.publisher.publish(data, ranges)
         manifest = dict(layout=asdict(layout), source=list(map(asdict, original)), placed=list(map(asdict, placed)))
         if self.codec == "zstd":

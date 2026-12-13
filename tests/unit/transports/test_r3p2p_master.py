@@ -119,7 +119,16 @@ def test_rank_read_with_full_relay(master, codec, monkeypatch):
     try:
         writers = [
             Writer(
-                dict(cfg, site="slow", capacity_mib=2, cp=4, target="train", compression=codec, stages=[[0, 2], [1, 3]])
+                dict(
+                    cfg,
+                    site="slow",
+                    capacity_mib=2,
+                    cp=4,
+                    target="train",
+                    compression=codec,
+                    zstd_workers=4,
+                    stages=[[0, 2], [1, 3]],
+                )
             )
             for _ in range(2)
         ]

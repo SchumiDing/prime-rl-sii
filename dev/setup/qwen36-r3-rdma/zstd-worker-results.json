@@ -1,0 +1,144 @@
+{
+  "environment": "One QZ CPU notebook, 20 CPUs, 80 GiB, Python 3.10, Mooncake 0.3.10.post2 with placement, TCP loopback. Separate allocation from master/cpu-results.json.",
+  "compression_only": {
+    "tokens": 393216,
+    "raw_bytes": 125829120,
+    "pyzstd": "0.19.1",
+    "libzstd": "1.6.0",
+    "repeats": 5,
+    "native": [
+      "0.25.0",
+      [
+        1,
+        5,
+        7
+      ]
+    ],
+    "runs": [
+      {
+        "frames": 64,
+        "encoded_bytes": 34765850,
+        "native_bytes": 34765850,
+        "median_ms": {
+          "1": 573.54,
+          "2": 392.25,
+          "4": 260.64,
+          "8": 200.37,
+          "16": 146.07,
+          "one_shot": 565.27,
+          "native4": 259.52,
+          "native8": 181.43,
+          "native16": 136.25
+        },
+        "median_cpu_ms": {
+          "1": 573.51,
+          "2": 739.22,
+          "4": 911.26,
+          "8": 1169.25,
+          "16": 1459.88,
+          "one_shot": 565.2,
+          "native4": 911.38,
+          "native8": 1134.86,
+          "native16": 1411.62
+        }
+      },
+      {
+        "frames": 128,
+        "encoded_bytes": 34797283,
+        "native_bytes": 34797283,
+        "median_ms": {
+          "1": 563.68,
+          "2": 389.4,
+          "4": 261.24,
+          "8": 185.68,
+          "16": 144.59,
+          "one_shot": 565.39,
+          "native4": 255.62,
+          "native8": 181.73,
+          "native16": 131.08
+        },
+        "median_cpu_ms": {
+          "1": 563.63,
+          "2": 737.97,
+          "4": 902.19,
+          "8": 1116.57,
+          "16": 1417.34,
+          "one_shot": 565.38,
+          "native4": 893.92,
+          "native8": 1131.95,
+          "native16": 1398.61
+        }
+      },
+      {
+        "frames": 512,
+        "encoded_bytes": 42811364,
+        "native_bytes": 42811364,
+        "median_ms": {
+          "1": 633.39,
+          "2": 431.57,
+          "4": 286.38,
+          "8": 202.97,
+          "16": 142.9,
+          "one_shot": 633.94,
+          "native4": 278.8,
+          "native8": 199.79,
+          "native16": 143.17
+        },
+        "median_cpu_ms": {
+          "1": 633.36,
+          "2": 810.69,
+          "4": 986.87,
+          "8": 1239.38,
+          "16": 1521.39,
+          "one_shot": 633.92,
+          "native4": 965.66,
+          "native8": 1222.88,
+          "native16": 1499.06
+        }
+      }
+    ]
+  },
+  "master_replay": {
+    "baseline_commit": "fb7972c44271a5f1fb1a1b515351da1220bba695",
+    "producers": 4,
+    "writer_instances": 3,
+    "serial": {
+      "samples": 512,
+      "cp": 32,
+      "codec": "zstd",
+      "multiplier": 4,
+      "raw_bytes": 64950927360,
+      "relay_limit": 1073741824,
+      "publish_s": 117.49442099407315,
+      "encoded_bytes": 17960525207,
+      "relay_bytes": 1073708620,
+      "slow_chunks": 21760,
+      "staged_chunks": 3784,
+      "consume_s": 182.76781249418855,
+      "read_bytes": 17960525207,
+      "verified_slices": 32768,
+      "active_after": 0,
+      "registered_after": 0
+    },
+    "parallel": {
+      "samples": 512,
+      "cp": 32,
+      "codec": "zstd",
+      "zstd_workers": 4,
+      "multiplier": 4,
+      "raw_bytes": 64950927360,
+      "relay_limit": 1073741824,
+      "publish_s": 89.85585102438927,
+      "compression_cpu_s": 424.475867591,
+      "encoded_bytes": 17960525207,
+      "relay_bytes": 1073644172,
+      "slow_chunks": 21760,
+      "staged_chunks": 3749,
+      "consume_s": 174.05313462764025,
+      "read_bytes": 17960525207,
+      "verified_slices": 32768,
+      "active_after": 0,
+      "registered_after": 0
+    }
+  }
+}
