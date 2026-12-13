@@ -45,6 +45,7 @@ bash "$experiment/run.sh" 1 "$runtime" "$run_dir"
 ```
 
 `run.sh` composes the pinned model and H200 recipes with the math and 80k overlays. The launcher checks the resolved settings, including GRPO, Muon, 81,920 completion tokens, an 83,968-token context and 20 optimizer steps. Mooncake carries the initial checkpoint, versioned updates and R3 buffers. Trainer ranks fetch their own R3 slices. HTTP serves the other sample columns and small descriptors. The two-role launcher creates a CP4 configuration if no role-specific `PRL_R3_CONFIG` is provided.
+For a shared routing and memory budget across workers, configure the [Mooncake Master extension](master/README.md) on every participant.
 
 ## Inspect the measurements
 

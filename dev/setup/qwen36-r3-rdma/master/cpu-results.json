@@ -1,0 +1,11 @@
+{
+  "mooncake": "v0.3.10.post2",
+  "master_base": "e1d6d6f6f49fbbd77b7ee6e5d0c77349f341b3e3",
+  "master_sha256": "55674e8241a9eaa29c7dc566395e234bbb085c34d52e4a7b851d6767f9c1bf7d",
+  "environment": "One 20-CPU 80 GiB notebook, Python 3.10, GCC 11.4, TCP loopback, no traffic shaping",
+  "workload": "Three writer pools, one fast relay, four trainer pools with eight CP ranks each, 128 four-document groups",
+  "runs": [
+    {"samples": 512, "cp": 32, "codec": "none", "multiplier": 2, "raw_bytes": 64950927360, "relay_limit": 1073741824, "publish_s": 52.44338524341583, "encoded_bytes": 64950927360, "relay_bytes": 1073731520, "slow_chunks": 10880, "staged_chunks": 530, "consume_s": 35.67359717562795, "read_bytes": 64950927360, "verified_slices": 32768, "active_after": 0, "registered_after": 0},
+    {"samples": 512, "cp": 32, "codec": "zstd", "multiplier": 4, "raw_bytes": 64950927360, "relay_limit": 1073741824, "publish_s": 109.7553019374609, "encoded_bytes": 17960525207, "relay_bytes": 1073709691, "slow_chunks": 21760, "staged_chunks": 3780, "consume_s": 48.71375100314617, "read_bytes": 17960525207, "verified_slices": 32768, "active_after": 0, "registered_after": 0}
+  ]
+}

@@ -19,8 +19,10 @@ from pathlib import Path
 
 import numpy as np
 
+from .control import _read_message, _send
+from .placement import Client
 from .routing import Link, Router
-from .transport import Pool, Region, _read_message, _send
+from .transport import Pool, Region
 
 
 def write(path, value):
@@ -47,7 +49,10 @@ def inventory(root):
             raise ValueError("broadcast requires regular files")
         if path.is_file():
             with path.open("rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                hasher = hashlib.sha256()
+                for chunk in iter(lambda: stream.read(1 << 20), b""):
+                    hasher.update(chunk)
+                digest = hasher.hexdigest()
             files.append((str(path.relative_to(root)), path.stat().st_size, digest))
     if not files:
         raise ValueError("empty artifact")
@@ -88,7 +93,7 @@ class Bundle:
         raise ValueError("chunk exceeds artifact")
 
 
-def schedule(config, total):
+def schedule(config, total, placement=None):
     """Replay solved windows or build one earliest-arrival tree per buffer."""
     source, targets = config["source"], config["targets"]
     budgets = {r: v["capacity"] - v.get("occupied", 0) for r, v in config["ranks"].items()}
@@ -100,7 +105,10 @@ def schedule(config, total):
         raise ValueError("invalid rank name")
     router = Router(Link(**v) for v in config["links"])
     template = config.get("plan")
-    if template:
+    if placement:
+        block, edges = placement
+        window = block
+    elif template:
         block = template["chunk_bytes"]
         window = config["payload_bytes"]
         if window <= 0 or set(template["received_us"]) != set(targets):
@@ -118,8 +126,9 @@ def schedule(config, total):
                 if t["part"] < len(sizes)
             ]
         else:
-            tree = router.broadcast(source, targets, sizes[0], free_bytes=budgets, reserve=False, now=0)
-            ops = [(i, i + 1, 0, a, b) for i, (a, b) in enumerate(tree.edges)]
+            if not placement:
+                edges = router.broadcast(source, targets, sizes[0], free_bytes=budgets, reserve=False, now=0).edges
+            ops = [(i, i + 1, 0, a, b) for i, (a, b) in enumerate(edges)]
         arrivals = {(source, i): 0 for i in range(len(sizes))}
         for start, end, i, a, b in sorted(ops):
             if (
@@ -209,6 +218,12 @@ class ArtifactPeer:
         self.fingerprint = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
         self.peak = 0
         next(schedule(config, config.get("payload_bytes", 1)))
+        self.master = None
+        if config.get("master"):
+            if config.get("plan"):
+                raise ValueError("choose either a solved plan or master broadcast")
+            self.master = Client(config["master"], Path(config["secret_file"]).read_bytes(), rank, self.pool.capacity)
+            write(control / f"pool-{rank}", self.master.pool)
         self.channels = Channels(control, config, rank, ip)
 
     def transfer(self, name, root):
@@ -223,14 +238,26 @@ class ArtifactPeer:
             raise ValueError("inconsistent weight configuration")
         bundle = Bundle(root, files, not self.source)
         total = sum(size for _, size, _ in files)
+        placement = None
+        if self.master and total:
+            if self.source:
+                targets = {t: wait(self.control / f"pool-{t}") for t in self.targets}
+                links = [(edge["src"], edge["dst"]) for edge in self.config["links"]]
+                _, _, sizes, _ = next(schedule(self.config, total))
+                ticket, placement = self.master.call("broadcast", targets=targets, size=sizes[0], links=links)
+                write(folder / "placement", placement)
+            else:
+                placement = wait(folder / "placement")
         with ThreadPoolExecutor(1) as reader:
-            for base, block, sizes, ops in schedule(self.config, total):
+            for base, block, sizes, ops in schedule(self.config, total, placement):
                 self._window(folder, bundle, base, block, sizes, ops, reader)
         if self.pool.used:
             raise RuntimeError("leaked weight registration")
         if self.source:
             for target in self.targets:
                 wait(folder / f"verified-{target}")
+            if placement:
+                self.master.call("release", ticket=ticket)
             write(folder / "commit", True)
         else:
             if inventory(root) != list(map(tuple, files)):

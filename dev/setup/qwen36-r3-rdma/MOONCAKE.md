@@ -4,6 +4,8 @@
 
 ## Where placement happens
 
+For job-wide R3 and weight placement, see the [optional Mooncake Master extension](master/README.md). The following describes the default local-router mode.
+
 The experiment uses the Mooncake Transfer Engine directly. In the [Python binding](https://github.com/kvcache-ai/Mooncake/blob/v0.3.7.post2/mooncake-integration/transfer_engine/transfer_engine_py.cpp#L699) a batch READ takes a peer session and address ranges. [P2PHANDSHAKE](https://github.com/kvcache-ai/Mooncake/blob/v0.3.7.post2/mooncake-transfer-engine/src/transfer_metadata.cpp#L100-L104) exchanges metadata between peers. [Store master replica allocation](https://github.com/kvcache-ai/Mooncake/blob/v0.3.7.post2/mooncake-store/src/master_service.cpp#L383-L393) applies to Store puts. It is outside the call path of these registered-memory transfers. The same separation holds in [0.3.10.post2](https://github.com/kvcache-ai/Mooncake/blob/v0.3.10.post2/mooncake-transfer-engine/src/transfer_metadata.cpp#L143-L148). Use the stock wheel.
 
 * The rollout worker's `PayloadServer.put` registers an immutable sample and publishes its descriptor only after all staging reads have completed. Each writer, relay and trainer process has a bounded pool of registered memory. The writer keeps the original for checkpointing and ordinary HTTP reads. HTTP carries descriptors and remaining columns.

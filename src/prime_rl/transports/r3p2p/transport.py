@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import itertools
 import json
 import os
@@ -17,6 +15,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
+
+from .control import _recv, _send
 
 
 @dataclass(frozen=True)
@@ -76,6 +76,7 @@ class Pool:
     def __init__(
         self, site, ip, capacity, protocol="tcp", before_read=None, engines=1, cache_bytes=0, peer_protocols=None
     ):
+        self.master = None
         self.protocol = protocol
         self.peer_protocols = peer_protocols or {}
         protocols = {protocol, *self.peer_protocols.values()}
@@ -183,7 +184,25 @@ class Pool:
                 self.bytes[site] += n
                 self.protocol_bytes[fabric] += n
 
-    def read(self, sources):
+    def read(self, sources, originals=None):
+        if self.master is None:
+            return self._read(sources)
+        candidates = [[r] for r in sources]
+        if originals is not None:
+            for replicas, other in zip(candidates, originals, strict=True):
+                if other.size != replicas[0].size:
+                    raise ValueError("inconsistent source and staged size")
+                fabric = self.peer_protocols.get(other.site, self.protocol)
+                if other.site != replicas[0].site and fabric in endpoints(other.session):
+                    replicas.append(other)
+        ticket, choices = self.master.call("read", ranges=[(rs[0].size, [r.site for r in rs]) for rs in candidates])
+        # On ambiguous TE failures both the registration and its reservation
+        # remain pinned for job recovery.
+        data = self._read([rs[i] for rs, i in zip(candidates, choices, strict=True)])
+        self.master.call("release", ticket=ticket)
+        return data
+
+    def _read(self, sources):
         total = sum(s.size for s in sources)
         if not 0 < total <= self.capacity:
             raise BufferError("invalid read size")
@@ -212,24 +231,6 @@ class Pool:
             self.cached = 0
         for key in idle:
             self.release(key)
-
-
-def _send(sock, key, value):
-    body = json.dumps(value, separators=(",", ":")).encode()
-    sock.sendall(hmac.digest(key, body, hashlib.sha256).hex().encode() + b" " + body + b"\n")
-
-
-def _recv(sock, key):
-    with sock.makefile("rb") as stream:
-        return _read_message(stream, key)
-
-
-def _read_message(stream, key):
-    line = stream.readline(65536)
-    mac, body = line.rstrip(b"\n").split(b" ", 1)
-    if not hmac.compare_digest(mac, hmac.digest(key, body, hashlib.sha256).hex().encode()):
-        raise ValueError("invalid relay message")
-    return json.loads(body)
 
 
 def relay(address, pool, secret):
@@ -271,6 +272,7 @@ class Publisher:
             raise ValueError("use a fresh per-run relay secret")
         self.pool, self.router, self.peers, self.secret = pool, router, peers, secret
         self.workers = ThreadPoolExecutor(workers)
+        self.tickets = {}
 
     def _call(self, site, **request):
         nonce = secrets.token_hex(16)
@@ -299,15 +301,26 @@ class Publisher:
 
     def publish(self, data, blocks):
         """Blocks are (offset, byte count, destination site), e.g. R3, support or logits."""
-        plan = []
-        for offset, count, dst in blocks:
+        blocks = list(blocks)
+        for offset, count, _ in blocks:
             if offset < 0 or count <= 0 or offset + count > data.nbytes:
                 raise ValueError("block outside sample")
-            path, _ = self.router.plan(self.pool.site, dst, count)
-            if any(hop not in self.peers for hop in path[1:-1]):
+        if self.pool.master:
+            if sum(n for _, n, _ in blocks) != data.nbytes:
+                raise ValueError("placement requires a complete sample")
+            ticket, paths = self.pool.master.call("write", blocks=[(n, dst) for _, n, dst in blocks], peers=self.peers)
+            try:
+                key, source = self.pool.keep(data)
+            except Exception:
+                self.pool.master.call("release", ticket=ticket)
+                raise
+            self.tickets[key] = ticket
+        else:
+            paths = [self.router.plan(self.pool.site, dst, n)[0] for _, n, dst in blocks]
+            if any(hop not in self.peers for path in paths for hop in path[1:-1]):
                 raise ValueError("unconfigured relay")
-            plan.append((offset, count, path))
-        key, source = self.pool.keep(data)
+            key, source = self.pool.keep(data)
+        plan = [(off, n, tuple(path)) for (off, n, _), path in zip(blocks, paths, strict=True)]
         original, placed, groups = [], [], defaultdict(list)
         for offset, count, path in plan:
             part = source.slice(offset, count)
@@ -331,6 +344,9 @@ class Publisher:
         for site, pin in reversed(leases):
             self._call(site, release=pin)
         self.pool.release(key)
+        if key in self.tickets:
+            self.pool.master.call("release", ticket=self.tickets[key])
+            del self.tickets[key]
 
 
 def blocks(layout, destinations):

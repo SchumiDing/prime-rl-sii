@@ -11,8 +11,6 @@ from pathlib import Path
 
 import numpy as np
 
-from prime_rl.trainer.rl.planner import balanced_partition, prepare_batch
-from prime_rl.transports.batch.types import StepBatch
 from prime_rl.transports.r3p2p.layout import Layout, packed_ranges, zigzag
 from prime_rl.transports.r3p2p.runtime import Reader
 from prime_rl.transports.r3p2p.transport import Pool, Region
@@ -32,6 +30,9 @@ def routes(i, n):
 
 
 def plan_groups(refs, args):
+    from prime_rl.trainer.rl.planner import balanced_partition, prepare_batch
+    from prime_rl.transports.batch.types import StepBatch
+
     """Fix the document count after publication. Global FFD need not produce four-doc rows."""
     groups = []
     for i in range(0, len(refs), 4):

@@ -14,9 +14,8 @@ from pathlib import Path
 import msgspec
 import numpy as np
 
-from prime_rl.transports.batch.types import RoutedExperts, SamplerSupport
-
 from .layout import Layout, packed_ranges, zigzag
+from .placement import Client
 from .routing import Link, Router
 from .transport import Pool, Publisher, Region, blocks, relay, select
 
@@ -25,9 +24,9 @@ def config():
     return json.loads(Path(os.environ["PRL_R3_CONFIG"]).read_text())
 
 
-def new_pool(cfg):
+def new_pool(cfg, *, staging=False):
     ip = os.getenv("PRL_NODE_IP") or socket.gethostbyname(socket.gethostname())
-    return Pool(
+    pool = Pool(
         cfg["site"],
         ip,
         cfg["capacity_mib"] << 20,
@@ -36,10 +35,14 @@ def new_pool(cfg):
         cache_bytes=cfg.get("cache_mib", 0) << 20,
         peer_protocols=cfg.get("peer_protocols"),
     )
+    if cfg.get("master"):
+        endpoint = cfg["peers"][pool.site] if staging else None
+        pool.master = Client(cfg["master"], secret(cfg), pool.site, pool.capacity, endpoint)
+    return pool
 
 
 def secret(cfg):
-    return Path(cfg["secret_file"]).read_bytes() if cfg.get("peers") else b""
+    return Path(cfg["secret_file"]).read_bytes() if cfg.get("peers") or cfg.get("master") else b""
 
 
 def compress_frames(data, ranges):
@@ -83,7 +86,10 @@ class Writer:
         if set(self.fields) - {"sampler_support", "logprobs"}:
             raise ValueError("only immutable sampling fields can be offloaded")
         self.publisher = Publisher(
-            new_pool(cfg), Router(Link(**edge) for edge in cfg["links"]), cfg.get("peers", {}), secret(cfg)
+            new_pool(cfg),
+            None if cfg.get("master") else Router(Link(**edge) for edge in cfg["links"]),
+            cfg.get("peers", {}),
+            secret(cfg),
         )
 
     def put(self, body):
@@ -127,6 +133,8 @@ class Writer:
             self.publisher.release(*pin)
 
     def restore(self, body, entry):
+        from prime_rl.transports.batch.types import RoutedExperts
+
         pins, manifest = entry
         fields = {name: self.publisher.pool.live[pins[name][0]] for name in manifest["fields"]}
         routes = RoutedExperts(*self._routes(pins["routed_experts"][0], manifest))
@@ -164,6 +172,8 @@ def detach(body, manifest):
 
 
 def restore_fields(body, fields):
+    from prime_rl.transports.batch.types import SamplerSupport
+
     updates = {
         name: msgspec.msgpack.decode(data, type=SamplerSupport if name == "sampler_support" else bytes)
         for name, data in fields.items()
@@ -242,37 +252,47 @@ class Reader:
         else:
             ranges = packed_ranges(lengths, padding, self.cp, self.rank)
         sources, slices = [], []
+        dynamic = self.placement == "placed" and getattr(self.pool, "master", None) is not None
+        originals = []
         frames = {}
         expected_sizes = {}
         for doc, lo, hi in ranges:
             parts = [Region(**v) for v in manifests[doc][self.placement]]
+            if dynamic:
+                replicas = [Region(**v) for v in manifests[doc]["source"]]
             codec = manifests[doc].get("compression", "none")
             if codec == "none":
                 raw = select(layouts[doc], parts, self.pp, [(lo, hi)])
+                if dynamic:
+                    originals.extend(select(layouts[doc], replicas, self.pp, [(lo, hi)]))
                 for region in raw:
                     slices.append((len(sources), 0, region.size))
                     sources.append(region)
             elif codec == "zstd":
                 layout = layouts[doc]
                 chunks = {
-                    (stage, i): (r, size)
-                    for (stage, i, size), r in zip(
-                        ((p, i, size) for p in range(len(layout.stages)) for i, _, _, _, size in layout.chunks(p)),
-                        parts,
-                        strict=True,
+                    (stage, i): (r, size, idx)
+                    for idx, ((stage, i, size), r) in enumerate(
+                        zip(
+                            ((p, i, size) for p in range(len(layout.stages)) for i, _, _, _, size in layout.chunks(p)),
+                            parts,
+                            strict=True,
+                        )
                     )
                 }
                 for p, i, offset, size in layout.spans(self.pp, [(lo, hi)]):
-                    region, expected = chunks[p, i]
+                    region, expected, idx = chunks[p, i]
                     # A whole-document frame can cover both halves of a zigzag rank.
                     if (doc, p, i) not in frames:
                         frames[doc, p, i] = len(sources)
                         expected_sizes[len(sources)] = expected
                         sources.append(region)
+                        if dynamic:
+                            originals.append(replicas[idx])
                     slices.append((frames[doc, p, i], offset, size))
             else:
                 raise ValueError("unknown R3 compression")
-        buf = self.pool.read(sources)
+        buf = self.pool.read(sources, originals) if dynamic else self.pool.read(sources)
         if frames:
             start = time.thread_time()
             cursor = 0
@@ -297,7 +317,7 @@ class Reader:
 
 def serve():
     cfg = config()
-    pool = new_pool(cfg)
+    pool = new_pool(cfg, staging=True)
     server = relay(tuple(cfg["peers"][pool.site]), pool, secret(cfg))
     try:
         threading.Event().wait()
