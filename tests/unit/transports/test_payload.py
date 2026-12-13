@@ -566,3 +566,128 @@ def test_link_or_copy_fallback_copies_atomically(tmp_path, monkeypatch):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["dst", "src"]
     assert link_or_copy(tmp_path / "missing", tmp_path / "dst2") is False
     assert not (tmp_path / "dst2").exists()
+
+
+@pytest.mark.parametrize("retain", [False, True])
+def test_trace_pool_end_to_end(tmp_path, monkeypatch, retain):
+    # Exercise multi-part MessagePack fields at a tiny threshold.
+    monkeypatch.setattr(wire, "_TRACE_PART_BYTES", 47)
+    import json
+
+    import torch
+
+    pytest.importorskip("mooncake.engine")
+    from prime_rl.transports.r3p2p.runtime import Reader
+    from prime_rl.transports.r3p2p.tensors import TRACE_TENSORS_KEY, attach_trace_tensor
+    from prime_rl.transports.r3p2p.transport import Pool
+
+    host = "127.0.0.1"
+    cfg = dict(
+        site="rollout",
+        target="train",
+        cp=3,
+        chunks_per_cp=4,
+        compression="zstd",
+        zstd_workers=2,
+        capacity_mib=32,
+        links=[dict(src="rollout", dst="train", latency_ms=1, mib_s=1000)],
+    )
+    path = tmp_path / "pool.json"
+    path.write_text(json.dumps(cfg))
+    monkeypatch.setenv("PRL_R3_CONFIG", str(path))
+    monkeypatch.setenv("PRL_NODE_IP", host)
+    server = RolloutStore(tmp_path / "data", host) if retain else PayloadServer(host)
+    writer = StoreWriter(tmp_path / "data", server.url) if retain else payload.StoreClient(server.url)
+    hook = PayloadHook(store=writer)
+    pool = Pool("train", host, 8 << 20)
+    rng = np.random.default_rng(497)
+    episodes = [_episode(rng, 3, 19, masked=True), _episode(rng, 6, 12, masked=True)]
+    expected = []
+    ref_ids = []
+    try:
+        for i, ep in enumerate(episodes):
+            trace = ep.traces[0]
+            branch = trace.branches[0]
+            n = len(branch.token_ids)
+            states = torch.arange(n * 5, dtype=torch.bfloat16).reshape(n, 5) + 100 * i
+            sizes = np.arange(n, dtype=np.int32) % 4
+            logits = np.arange(sizes.sum(), dtype=np.float32) + 100 * i
+            attach_trace_tensor(trace, branch.index, "encoder_states", states)
+            attach_trace_tensor(trace, branch.index, "candidate_logits", logits, counts=sizes, alignment="label")
+            expected.append((states, sizes, logits))
+            hook.keep(ep, "rl")
+            assert TRACE_TENSORS_KEY not in trace.info
+        refs = _refs(episodes, seq_len=64)
+        for ref in refs:
+            ref_ids.append(ref.id)
+            blob, meta = msgspec.msgpack.decode(server.descriptor(ref.id))
+            detached = msgspec.msgpack.decode(blob, type=wire.SampleBody)
+            assert not detached.token_ids and not detached.logprobs and detached.trace_tensors is None
+            assert len(meta["tensors"]["encoder_states"]["frames"]) == 12
+            assert "support" in meta and "layout" in meta
+            body = msgspec.msgpack.decode(server.get(ref.id), type=wire.SampleBody)
+            values = np.ones(np.frombuffer(body.mask, np.bool_).sum(), np.float32)
+            assert server.set_advantages(ref.id, values.tobytes())
+            saved = tmp_path / ref.id
+            assert server.persist_blob(ref.id, saved)
+            persisted = msgspec.msgpack.decode(saved.read_bytes(), type=wire.SampleBody)
+            assert persisted.trace_tensors == body.trace_tensors
+            assert persisted.sampler_support == body.sampler_support
+            assert persisted.advantages is not None
+        refs[1].num_tokens -= 1
+        plan = wire.MicroBatchPlan(refs, 0, 0, padding=1)
+        states = torch.cat([expected[0][0], expected[1][0][:-1], torch.zeros(1, 5, dtype=torch.bfloat16)])
+        sizes = np.concatenate([expected[0][1], expected[1][1][:-1], [0]])
+        logits = np.concatenate([expected[0][2], expected[1][2][: expected[1][1][:-1].sum()]])
+        offsets = np.cumsum([0, *sizes])
+        with ThreadPoolExecutor(4) as pool_workers:
+            for rank in range(4):
+                mb = materialize_micro_batches([plan], pool_workers, Reader(pool, rank, 4)).micro_batches[0]
+                batch = DataLoader._micro_batch_to_tensor(None, mb)
+                start, end = rank * 10, (rank + 1) * 10
+                torch.testing.assert_close(batch["trace_tensors"]["encoder_states"][0], states[start:end])
+                from prime_rl.transports.r3p2p.tensors import model_inputs
+
+                class Adapter(torch.nn.Module):
+                    def prepare_trace_inputs(self, values, counts, *, device):
+                        return {
+                            "rows": counts["candidate_logits"].to(device),
+                            "scores": values["candidate_logits"].to(device),
+                        }
+
+                    def forward(self, rows, scores):
+                        assert rows.sum().item() == scores.numel()
+                        return scores
+
+                model = Adapter()
+                inputs = model_inputs(model, batch["trace_tensors"], batch["trace_tensor_counts"], "cpu")
+                actual = model(**inputs)[0]
+                np.testing.assert_array_equal(actual.numpy(), logits[offsets[start + 1] : offsets[min(end + 1, 40)]])
+                np.testing.assert_array_equal(
+                    batch["trace_tensor_counts"]["candidate_logits"][0], np.append(sizes, 0)[start + 1 : end + 1]
+                )
+                assert mb.routed_experts.shape[0] == 10
+                assert mb.sampler_support is not None
+                disk = msgspec.structs.replace(refs[0], url=tmp_path.as_uri())
+                mixed = msgspec.structs.replace(plan, samples=[disk, refs[1]])
+                restored = materialize_micro_batches([mixed], pool_workers, Reader(pool, rank, 4)).micro_batches[0]
+                assert restored.trace_tensors == mb.trace_tensors
+                assert restored.sampler_support == mb.sampler_support
+                assert restored.routed_experts == mb.routed_experts
+            if retain:
+                server.trained(payload.Trained(1, ref_ids, 0))
+                assert not server.r3.publisher.pool.used
+                resumed = materialize_micro_batches([plan], pool_workers, Reader(pool, 0, 4)).micro_batches[0]
+                assert (
+                    resumed.trace_tensors["encoder_states"].raw
+                    == expected[0][0][:10].view(torch.uint8).numpy().tobytes()
+                )
+                server.trained(payload.Trained(1, [], 1))
+                assert not server.r3.publisher.pool.used
+    finally:
+        for key in list(server.blobs):
+            server.delete(key)
+        pool.drain()
+        server.http.shutdown()
+        server.http.server_close()
+    assert not server.r3.publisher.pool.used

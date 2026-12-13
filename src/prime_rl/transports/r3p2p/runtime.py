@@ -15,6 +15,9 @@ from pathlib import Path
 import msgspec
 import numpy as np
 
+from prime_rl.transports.batch.types import MMRefs, TraceTensor
+
+from . import tensors
 from .layout import Layout, packed_ranges, zigzag
 from .placement import Client
 from .routing import Link, Router
@@ -128,8 +131,7 @@ class Writer:
         self._stats_lock = threading.Lock()
         self.chunks_per_cp = cfg.get("chunks_per_cp", 2)
         self.fields = cfg.get("field_targets", {})
-        if set(self.fields) - {"sampler_support", "logprobs"}:
-            raise ValueError("only immutable sampling fields can be offloaded")
+        self.default_target = self.target[-1] if isinstance(self.target, list) else self.target
         self.publisher = Publisher(
             new_pool(cfg),
             None if cfg.get("master") else Router(Link(**edge) for edge in cfg["links"]),
@@ -157,6 +159,34 @@ class Writer:
         pin, meta = self._publish(data, ranges, self.codec)
         return pin, dict(layout=asdict(layout), **meta)
 
+    def _tensor(self, tensor, dst, tokens=None):
+        data, ranges, meta = tensors.pack_tensor(tensor, self.cp, self.chunks_per_cp, dst, tokens)
+        pin, locations = self._publish(data, ranges, self.codec)
+        return pin, dict(**meta, **locations)
+
+    def revise(self, entry, body):
+        """Scoring and credit update only their own columns before handing references to training."""
+        pins, manifest = entry
+        changes = {}
+        try:
+            for name in ("ref_logprobs", "advantages"):
+                data = getattr(body, name)
+                if data is None:
+                    continue
+                n = manifest["tokens"]
+                tensor = TraceTensor(data, [n, 4], "uint8")
+                pin, meta = self._tensor(tensor, self.fields.get(name, self.default_target), n)
+                changes[name] = (pin, dict(names=[name], **meta))
+        except Exception:
+            self.release({name: pin for name, (pin, _) in changes.items()})
+            raise
+        for name, (pin, meta) in changes.items():
+            previous = pins.get(name)
+            pins[name] = pin
+            manifest["columns"][name] = meta
+            if previous is not None:
+                self.publisher.release(*previous)
+
     def put(self, body):
         pins, manifest = {}, {}
         routes = body.routed_experts
@@ -172,18 +202,34 @@ class Writer:
                     raise ValueError("sampler and routing rows differ")
                 pins["sampler_support"], locations = self._publish(data, ranges, self.support_codec)
                 manifest["support"] = dict(**meta, **locations)
-            for name, dst in self.fields.items():
-                if name == "sampler_support":
-                    continue
-                value = getattr(body, name)
-                if value is None:
-                    continue
-                array = np.frombuffer(msgspec.msgpack.encode(value), dtype=np.uint8)
-                size = 4 << 20
-                ranges = ((i, min(size, array.size - i), dst) for i in range(0, array.size, size))
-                pin, hops, _, parts = self.publisher.publish(array, ranges)
-                pins[name] = (pin, hops)
-                manifest["fields"][name] = list(map(asdict, parts))
+            n = None
+            if hasattr(body, "token_ids"):
+                n = len(body.token_ids) // 4
+                if (
+                    not n
+                    or (routes is not None and routes.shape[0] != n)
+                    or (support is not None and meta["tokens"] != n)
+                ):
+                    raise ValueError("trace rows differ from token count")
+                manifest.update(tokens=n, columns={})
+                for key, dst, names, tensor in tensors.columns(body, self.fields, self.default_target):
+                    pins[key], group = self._tensor(tensor, dst, n)
+                    manifest["columns"][key] = dict(names=names, **group)
+                if body.mm_refs is not None:
+                    data = msgspec.msgpack.encode(body.mm_refs)
+                    pins["mm_refs"], manifest["mm_refs"] = self._tensor(
+                        TraceTensor(data, [len(data)], "uint8"), self.fields.get("mm_refs", self.default_target)
+                    )
+            for name, tensor in (getattr(body, "trace_tensors", None) or {}).items():
+                if not name.isidentifier() or name in (
+                    *tensors.COLUMNS,
+                    "sampler_support",
+                    "routed_experts",
+                    "mm_refs",
+                ):
+                    raise ValueError(f"reserved or invalid trace tensor {name}")
+                pins["trace:" + name], locations = self._tensor(tensor, self.fields.get(name, self.default_target), n)
+                manifest.setdefault("tensors", {})[name] = locations
         except Exception:
             self.release(pins)
             raise
@@ -193,12 +239,30 @@ class Writer:
         for pin in pins.values():
             self.publisher.release(*pin)
 
+    def local_tensor(self, entry, key, meta):
+        data = self.publisher.pool.live[entry[0][key][0]]
+        return tensors.read_tensor(meta, [(0, meta["tokens"])], lambda *_: data, decode_frame)
+
+    def restore_columns(self, body, entry):
+        updates = {}
+        for key, meta in entry[1].get("columns", {}).items():
+            updates.update(tensors.unpack_columns(self.local_tensor(entry, key, meta), meta["names"]))
+        return msgspec.structs.replace(body, **updates)
+
     def restore(self, body, entry):
         from prime_rl.transports.batch.types import RoutedExperts
 
         pins, manifest = entry
         fields = {name: self.publisher.pool.live[pins[name][0]] for name in manifest["fields"]}
-        body = restore_fields(body, fields)
+        body = self.restore_columns(restore_fields(body, fields), entry)
+        if "mm_refs" in manifest:
+            mm = self.local_tensor(entry, "mm_refs", manifest["mm_refs"])
+            body = msgspec.structs.replace(body, mm_refs=msgspec.msgpack.decode(mm.raw, type=MMRefs))
+        if "tensors" in manifest:
+            restored = {
+                name: self.local_tensor(entry, "trace:" + name, meta) for name, meta in manifest["tensors"].items()
+            }
+            body = msgspec.structs.replace(body, trace_tensors=restored)
         if "support" in manifest:
             n = manifest["support"]["tokens"]
             raw = self.publisher.pool.live[pins["sampler_support"][0]]
@@ -239,7 +303,10 @@ def detach(body, manifest):
     fields = {name: b"" if name == "logprobs" else None for name in manifest["fields"]}
     if "support" in manifest:
         fields["sampler_support"] = None
-    return msgspec.structs.replace(body, routed_experts=None, **fields)
+    for meta in manifest.get("columns", {}).values():
+        for name in meta["names"]:
+            fields[name] = b"" if name in tensors.REQUIRED else None
+    return msgspec.structs.replace(body, routed_experts=None, mm_refs=None, trace_tensors=None, **fields)
 
 
 def restore_fields(body, fields):
@@ -280,6 +347,7 @@ class Reader:
         self.decode_cpu = 0.0
         self._lock = threading.Lock()
         self.read_bytes = 0
+        self.field_bytes = 0
 
     def record_step(self, step, rank, batches):
         """Optional per-rank receipts for the two-node replay recipe."""
@@ -288,11 +356,11 @@ class Reader:
         rows = []
         for batch in batches:
             routes = batch.routed_experts
-            if routes is None and (batch.sampler_support is not None or not batch.loss_mask.any()):
+            if routes is None:
                 entries = len(batch.sampler_support.ids) // 4 if batch.sampler_support is not None else 0
                 rows.append(dict(r3_bytes=0, support_entries=entries))
                 continue
-            if routes is None or routes.shape[0] * self.cp != sum(batch.seq_lens):
+            if routes.shape[0] * (1 if batch.mm_refs else self.cp) != sum(batch.seq_lens):
                 raise ValueError("missing or unsharded R3 in trainer receipt")
             rows.append(
                 dict(
@@ -311,26 +379,85 @@ class Reader:
         tmp.write_text(json.dumps(receipt))
         tmp.replace(path)
         self.read_bytes = 0
+        self.field_bytes = 0
 
-    def with_fields(self, body, manifest):
+    def fetch(self, placed, sources):
+        """Stream oversized frames in bounded reads while retaining replica choices."""
+
+        def read(batch, original):
+            if self.placement == "source":
+                return self.pool.read(original)
+            if self.pool.master is not None:
+                return self.pool.read(batch, original)
+            return self.pool.read(batch)
+
+        parts, batch, original = [], [], []
+        limit = self.pool.capacity
+        used = 0
+        for target, source in zip(placed, sources, strict=True):
+            if source.size != target.size or limit <= 0:
+                raise ValueError("invalid trace region or pool size")
+            offset = 0
+            while offset < source.size:
+                size = min(limit - used, source.size - offset)
+                batch.append(target.slice(offset, size))
+                original.append(source.slice(offset, size))
+                used += size
+                offset += size
+                if used == limit:
+                    parts.append(read(batch, original))
+                    batch, original, used = [], [], 0
+        if batch:
+            parts.append(read(batch, original))
+        with self._lock:
+            self.field_bytes += sum(map(len, parts))
+        return b"".join(parts)
+
+    def with_fields(self, body, manifest, length=None):
         fields = {
             name: self.pool.read([Region(**part) for part in parts]) for name, parts in manifest["fields"].items()
         }
-        return restore_fields(body, fields)
+        body = restore_fields(body, fields)
+        updates = {}
+        for meta in manifest.get("columns", {}).values():
+            n = meta["tokens"] if length is None else length
+            tensor = tensors.read_tensor(meta, [(0, n)], self.fetch, decode_frame)
+            updates.update(tensors.unpack_columns(tensor, meta["names"]))
+        if "mm_refs" in manifest:
+            meta = manifest["mm_refs"]
+            mm = tensors.read_tensor(meta, [(0, meta["tokens"])], self.fetch, decode_frame)
+            updates["mm_refs"] = msgspec.msgpack.decode(mm.raw, type=MMRefs)
+        return msgspec.structs.replace(body, **updates) if updates else body
+
+    def packed_tensors(self, lengths, padding, manifests):
+        return tensors.packed_tensors(
+            lengths, padding, manifests, self.cp, self.rank, self.order, self.fetch, decode_frame
+        )
 
     def packed_support(self, lengths, padding, manifests):
-        def fetch(placed, sources):
-            if self.placement == "source":
-                return self.pool.read(sources)
-            if self.pool.master is not None:
-                return self.pool.read(placed, sources)
-            return self.pool.read(placed)
-
         intervals = label_ranges(lengths, padding, self.cp, self.rank, self.order, self.full_support)
-        return read_support(lengths, padding, manifests, intervals, fetch, decode_frame)
+        return read_support(lengths, padding, manifests, intervals, self.fetch, decode_frame)
+
+    def packed_vision(self, lengths, padding, manifests):
+        reader = Reader(self.pool, 0, 1, self.pp, self.pp_size, placement=self.placement)
+        routes = reader.packed(lengths, padding, manifests)
+        with self._lock:
+            self.read_bytes += len(routes[0])
+        return routes
 
     def packed(self, lengths, padding, manifests):
-        layouts = [Layout(**m["layout"]) for m in manifests]
+        stages = next((m["layout"]["stages"] for m in manifests if "layout" in m), None)
+        if stages is None and self.pp_size > 1:
+            stages = config().get("stages")
+        layouts = []
+        for manifest in manifests:
+            if "layout" in manifest:
+                layouts.append(Layout(**manifest["layout"]))
+            else:
+                routes = manifest["inline_routes"]
+                n, layers, k = routes.shape
+                layouts.append(Layout(n, layers, k, routes.dtype, 1, stages or [list(range(layers))]))
+
         first = layouts[0]
         if (
             len(lengths) != len(layouts)
@@ -354,7 +481,15 @@ class Reader:
         originals = []
         frames = {}
         expected_sizes = {}
+        inline = False
         for doc, lo, hi in ranges:
+            if "inline_routes" in manifests[doc]:
+                routes = manifests[doc]["inline_routes"]
+                arr = np.frombuffer(routes.data, routes.dtype).reshape(routes.shape)
+                data = arr[lo:hi, first.stages[self.pp], :].tobytes()
+                slices.append((None, data, len(data)))
+                inline = True
+                continue
             parts = [Region(**v) for v in manifests[doc][self.placement]]
             if dynamic:
                 replicas = [Region(**v) for v in manifests[doc]["source"]]
@@ -390,8 +525,10 @@ class Reader:
                     slices.append((frames[doc, p, i], offset, size))
             else:
                 raise ValueError("unknown R3 compression")
-        buf = self.pool.read(sources, originals) if dynamic else self.pool.read(sources)
-        if frames:
+        buf = b""
+        if sources:
+            buf = self.pool.read(sources, originals) if dynamic else self.pool.read(sources)
+        if frames or inline:
             start = time.thread_time()
             cursor = 0
             stream = memoryview(buf)
@@ -402,7 +539,9 @@ class Reader:
                 if index in expected_sizes:
                     frame = memoryview(decode_frame(frame, expected_sizes[index]))
                 decoded.append(frame)
-            buf = b"".join(decoded[index][offset : offset + size] for index, offset, size in slices)
+            buf = b"".join(
+                offset if index is None else decoded[index][offset : offset + size] for index, offset, size in slices
+            )
             with self._lock:
                 self.decode_cpu += time.thread_time() - start
         shape = [(sum(lengths) + padding) // self.cp, len(first.stages[self.pp]), first.topk]

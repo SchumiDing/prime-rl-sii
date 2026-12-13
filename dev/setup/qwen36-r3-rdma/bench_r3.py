@@ -27,7 +27,7 @@ from prime_rl.transports.batch.types import SampleRef, StepBatch
 from prime_rl.transports.payload import PayloadServer, encode_sample, materialize_micro_batches
 from prime_rl.transports.r3p2p.routing import Link, Router
 from prime_rl.transports.r3p2p.runtime import Reader
-from prime_rl.transports.r3p2p.transport import Pool, relay
+from prime_rl.transports.r3p2p.transport import relay
 from prime_rl.utils.cp import shard_for_cp
 
 SITES = ("local", "fast", "slow", "train", "train1", "train2", "train3")
@@ -218,9 +218,9 @@ def run_rank(args, pool, records, mode, dp, rank, lane, items):
             del result, tensor, local
             if not args.overlap and (len(elapsed) % 16 == 0 or len(elapsed) == len(items)):
                 write(folder / f"{mode}-{dp}-{rank}-{lane}.progress", len(elapsed))
-    if args.zstd:
-        with pool.lock:
-            pool.requests["decode_cpu"] += reader.decode_cpu
+    with pool.lock:
+        pool.requests["decode_cpu"] += reader.decode_cpu
+        pool.requests["field_bytes"] += reader.field_bytes
     return elapsed
 
 
@@ -324,7 +324,7 @@ def consume(args, pool, start):
                 write(folder / f"{mode}.start", time.time() + 1)
             target = wait(folder / f"{mode}.start")
             time.sleep(max(0, target - time.time()))
-        requests = Counter()
+        before_requests = Counter(pool.requests)
         before = Counter(pool.bytes)
         rx_path = Path("/sys/class/net") / os.getenv("R3_INTERFACE", "eth0") / "statistics/rx_bytes"
         rx_start = int(rx_path.read_text())
@@ -362,6 +362,7 @@ def consume(args, pool, start):
                     jobs = submit(executor, plans)
                 times = [t for j in jobs for t in j.result()]
             counts = Counter(pool.bytes) - before
+            requests = Counter(pool.requests) - before_requests
         seconds = time.monotonic() - begin
         expected = sum(args.lengths) * 320 // args.trainers
         required = expected * (args.cp if mode in ("full", "placed-full") else 1)
@@ -371,6 +372,7 @@ def consume(args, pool, start):
         elif mode in ("whole", "whole-zigzag"):
             key = "whole_bytes_by_rank" if mode == "whole" else "zigzag_bytes_by_rank"
             required = sum(stats[key][r] for r in ranks)
+        required += requests["field_bytes"]
         assert sum(counts.values()) == required, (dict(counts), required)
         assert len(times) == args.samples // (4 if args.four_docs else 1) * args.cp // args.trainers
         checks = (8 if "zigzag" in mode else 1) if args.four_docs else 2
@@ -471,7 +473,9 @@ def main(args):
     ip = socket.gethostbyname(socket.gethostname())
     secret = (folder / "secret").read_bytes()
     if site in sites[3:]:
-        pool = Pool("train", ip, 64 << 30, args.protocol, Shaper(), engines=args.engines, cache_bytes=6 << 30)
+        pool = variable.MeasuredPool(
+            "train", ip, 64 << 30, args.protocol, Shaper(), engines=args.engines, cache_bytes=6 << 30
+        )
         server = None
     else:
         cfg = dict(

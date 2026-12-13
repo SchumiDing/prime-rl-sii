@@ -47,6 +47,11 @@ def pack_support(support, cp, multiplier, destination):
     return np.frombuffer(b"".join(parts), np.uint8), ranges, meta
 
 
+def inline_support(support):
+    data, ranges, meta = pack_support(support, 1, 1, None)
+    return dict(**meta, compression="none", inline=[data[o : o + s] for o, s, _ in ranges])
+
+
 def label_ranges(lengths, padding, cp, rank, order, full):
     total = sum(lengths)
     if not lengths or min(lengths) <= 0 or padding < 0 or (total + padding) % cp:
@@ -113,7 +118,7 @@ def read_support(lengths, padding, manifests, intervals, fetch, decode):
                 if segments:
                     requests.append((doc, i, row, b - a, raw_size, segments))
             if end != support["tokens"] or not (
-                len(support["frames"]) == len(support["source"]) == len(support["placed"])
+                "inline" in support or len(support["frames"]) == len(support["source"]) == len(support["placed"])
             ):
                 raise ValueError("incomplete sampler descriptor")
         base += length
@@ -121,13 +126,19 @@ def read_support(lengths, padding, manifests, intervals, fetch, decode):
     counts, flags = bytearray(4 * rows), bytearray(rows)
     ids, probs = [], []
     if requests:
-        sources = [Region(**supports[d]["source"][i]) for d, i, *_ in requests]
-        placed = [Region(**supports[d]["placed"][i]) for d, i, *_ in requests]
-        buf = memoryview(fetch(placed, sources))
+        remote = [(d, i) for d, i, *_ in requests if "inline" not in supports[d]]
+        sources = [Region(**supports[d]["source"][i]) for d, i in remote]
+        placed = [Region(**supports[d]["placed"][i]) for d, i in remote]
+        buf = memoryview(fetch(placed, sources)) if remote else memoryview(b"")
+        regions = iter(sources)
         cursor = 0
-        for (doc, _, row, n, raw_size, segments), region in zip(requests, sources, strict=True):
-            frame = buf[cursor : cursor + region.size]
-            cursor += region.size
+        for doc, i, row, n, raw_size, segments in requests:
+            if "inline" in supports[doc]:
+                frame = memoryview(supports[doc]["inline"][i])
+            else:
+                region = next(regions)
+                frame = buf[cursor : cursor + region.size]
+                cursor += region.size
             if supports[doc]["compression"] == "zstd":
                 frame = memoryview(decode(frame, raw_size))
             elif supports[doc]["compression"] != "none" or len(frame) != raw_size:

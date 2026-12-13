@@ -1154,6 +1154,8 @@ def forward(
     temperature: Tensor | None = None,
     routed_experts: Int[Tensor, "batch seq layers topk"] | None = None,
     support: TokenSupport | None = None,
+    trace_tensors: dict[str, Tensor] | None = None,
+    trace_tensor_counts: dict[str, Tensor] | None = None,
     mm_kwargs: dict[str, Tensor] | None = None,
     mm_token_type_ids: Int[Tensor, "batch seq"] | None = None,
     # True when seq_lens holds the full pre-CP-shard document boundaries
@@ -1179,4 +1181,13 @@ def forward(
     if routed_experts is not None:
         kwargs["routed_experts"] = routed_experts
 
+    # Models opt into extra rollout inputs. Keep ordinary models and their
+    # autograd paths unchanged, including trainable vision encoders.
+    if trace_tensors:
+        from prime_rl.transports.r3p2p.tensors import model_inputs
+
+        inputs = model_inputs(model, trace_tensors, trace_tensor_counts or {}, input_ids.device)
+        if kwargs.keys() & inputs.keys():
+            raise ValueError("trace inputs cannot override model arguments")
+        kwargs.update(inputs)
     return cast_float_and_contiguous(model(**kwargs))

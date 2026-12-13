@@ -21,6 +21,7 @@ from prime_rl.transports.batch.types import (
 )
 from prime_rl.transports.payload import PayloadServer, materialize_micro_batches
 from prime_rl.transports.r3p2p.runtime import Reader
+from prime_rl.transports.r3p2p.tensors import as_tensor, model_inputs
 from prime_rl.transports.r3p2p.transport import Pool
 
 
@@ -64,12 +65,14 @@ def test_live_rank_views_and_checkpoint(tmp_path, monkeypatch, compression):
                 bytes(n * 4),
                 routed_experts=RoutedExperts(routes.tobytes(), list(routes.shape), "int16"),
                 sampler_support=support,
+                trace_tensors={"encoder_states": as_tensor(routes[:, 0].astype(np.float32))},
             )
             server.put(key, msgspec.msgpack.encode(body))
             assert server.set_advantages(key, np.ones(n, np.float32).tobytes())
             saved = tmp_path / key
             assert server.persist_blob(key, saved)
             restored = msgspec.msgpack.decode(saved.read_bytes(), type=SampleBody)
+            assert restored.trace_tensors == body.trace_tensors
             assert restored.routed_experts == body.routed_experts
             assert restored.logprobs == body.logprobs and restored.sampler_support == support
             assert restored.advantages == np.ones(n, np.float32).tobytes()
@@ -91,6 +94,17 @@ def test_live_rank_views_and_checkpoint(tmp_path, monkeypatch, compression):
                 reader = Reader(pool, rank, 2, stage, 2)
                 mb = materialize_micro_batches([plan], fetch, reader).micro_batches[0]
                 reader.record_step(0, stage * 2 + rank, [mb])
+            import torch
+
+            class Decoder(torch.nn.Module):
+                def forward(self, *, encoder_states):
+                    return encoder_states.sum(-1)
+
+            decoder = Decoder()
+            batch = DataLoader._micro_batch_to_tensor(None, mb)
+            extra = model_inputs(decoder, batch["trace_tensors"], batch["trace_tensor_counts"], "cpu")
+            rows = np.pad(expected[:28, 0].sum(-1), (0, 4))
+            np.testing.assert_array_equal(decoder(**extra)[0].numpy(), np.split(rows, 2)[rank])
             actual = np.frombuffer(mb.routed_experts.data, np.int16).reshape(mb.routed_experts.shape)
             np.testing.assert_array_equal(actual, np.split(expected, 2)[rank][:, stages[stage], :])
             np.testing.assert_array_equal(np.frombuffer(mb.inference_logprobs, np.float32)[:28], -1.0)
@@ -320,7 +334,15 @@ def test_top_p_only_packed_labels_and_full_distribution(tmp_path, monkeypatch, c
                 assert local.replayed == (expected > 0).tobytes()
             before = dict(pool.bytes)
             assert pack(Reader(pool, 1, 4), msgspec.structs.replace(plan, dummy=True)) is None
-            assert before == dict(pool.bytes)
+            # Dummy batches still materialize token columns, but never fetch replay candidates.
+            columns = sum(
+                part["size"]
+                for ref in refs
+                for field in server.registrations[ref.id][1]["columns"].values()
+                for part, (start, *_) in zip(field["source"], field["frames"], strict=True)
+                if start < ref.num_tokens
+            )
+            assert sum(pool.bytes.values()) - sum(before.values()) == columns
     finally:
         for key in list(server.blobs):
             server.delete(key)

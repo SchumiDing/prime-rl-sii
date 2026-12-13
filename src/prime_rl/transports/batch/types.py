@@ -20,6 +20,33 @@ class RoutedExperts(msgspec.Struct, array_like=True, gc=False, omit_defaults=Tru
     dtype: str
 
 
+# MessagePack bin32 limits individual values to fewer than 2**32 bytes.
+_TRACE_PART_BYTES = 1 << 30
+
+
+class TraceTensor(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
+    """Token-major dense rows or flat ragged entries with int32 per-token counts."""
+
+    data: bytes | list[bytes]
+    shape: list[int]
+    dtype: str
+    alignment: str = "token"
+    counts: bytes | None = None
+
+    def __post_init__(self):
+        if isinstance(self.data, bytes) and len(self.data) > _TRACE_PART_BYTES:
+            size = _TRACE_PART_BYTES
+            self.data = [self.data[i : i + size] for i in range(0, len(self.data), size)]
+
+    @property
+    def raw(self) -> bytes:
+        return self.data if isinstance(self.data, bytes) else b"".join(self.data)
+
+    @property
+    def nbytes(self) -> int:
+        return len(self.data) if isinstance(self.data, bytes) else sum(map(len, self.data))
+
+
 class SamplerSupport(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
     """The sampler's support per token in CSR form: an int32 count per token position (0 = none),
     the flat int32 ``ids`` and a bool per token marking a replayed sampling mask (any other row is
@@ -71,6 +98,7 @@ class SampleBody(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
     routed_experts: RoutedExperts | None = None
     sampler_support: SamplerSupport | None = None
     advantages: bytes | None = None  # float32
+    trace_tensors: dict[str, TraceTensor] | None = None
 
 
 class SampleRef(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
@@ -237,3 +265,4 @@ class MicroBatch(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
     # Trailing padding tokens, folded into the last sequence's length by ``pad_micro_batch``.
     padding: int = 0
     staleness: memoryview | None = None
+    trace_tensors: dict[str, TraceTensor] | None = None

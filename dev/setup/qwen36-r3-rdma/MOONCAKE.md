@@ -8,10 +8,10 @@ For job-wide R3 and weight placement, see the [optional Mooncake Master extensio
 
 The experiment uses the Mooncake Transfer Engine directly. In the [Python binding](https://github.com/kvcache-ai/Mooncake/blob/v0.3.7.post2/mooncake-integration/transfer_engine/transfer_engine_py.cpp#L699) a batch READ takes a peer session and address ranges. [P2PHANDSHAKE](https://github.com/kvcache-ai/Mooncake/blob/v0.3.7.post2/mooncake-transfer-engine/src/transfer_metadata.cpp#L100-L104) exchanges metadata between peers. [Store master replica allocation](https://github.com/kvcache-ai/Mooncake/blob/v0.3.7.post2/mooncake-store/src/master_service.cpp#L383-L393) applies to Store puts. It is outside the call path of these registered-memory transfers. The same separation holds in [0.3.10.post2](https://github.com/kvcache-ai/Mooncake/blob/v0.3.10.post2/mooncake-transfer-engine/src/transfer_metadata.cpp#L143-L148). Use the stock wheel.
 
-* The rollout worker's `PayloadServer.put` registers an immutable sample and publishes its descriptor only after all staging reads have completed. Each writer, relay and trainer process has a bounded pool of registered memory. The writer keeps the original for checkpointing and ordinary HTTP reads. HTTP carries descriptors and remaining columns.
+* The rollout worker's `PayloadServer.put` registers an immutable sample and publishes its descriptor only after all staging reads have completed. Each writer, relay and trainer process has a bounded pool of registered memory. The writer keeps the original for checkpointing and ordinary HTTP reads. The trainer fetches the descriptor over HTTP. The bulk fields use Mooncake.
 * A directed edge has serialization time in seconds equal to bytes divided by `mib_s * 2**20`. Departure is the later of arrival and the link's next available time, plus `queue_ms`. Propagation follows serialization. FIFO Dijkstra minimizes predicted arrival for each chunk. Virtual reservations are shared among concurrent calls on a writer. They describe predicted contention, with no cluster-wide telemetry. Equal paths are grouped into one batch per hop. A direct route leaves data at source. On a longer route, each intermediate pool pulls its parts and the trainer pulls from the last intermediate. Capacity exhaustion fails the put.
 * Stage-major R3 storage supports arbitrary ordered lists of layer IDs. For a writer configured with `cp=N` and `chunks_per_cp=K` (default 2), each stage has up to K × N logical ranges per document. Cut i is at `floor(i * tokens / (K * N))`. This stores no rank assignment. A consumer can use a different CP degree. The rank reads byte intersections in consumer order, including truncation and repeated padding. The recipe uses Prime's contiguous `setup_cp_params` layout. The separate `Reader(order="zigzag")` option maps aligned documents to chunks `r` and `2*cp-1-r`. Only use that option with matching token order. The transport does not change attention or implement a PP model scheduler.
-* R3 has no rank-zero relay. The existing world collective waits for all consumers before one rank per data group issues deletes. On read error, the step fails collectively before releases. A failed transfer or a lost delivery acknowledgement can leave registrations pinned. Restart the affected job processes after ambiguous transport failures. Idle scratch buffers are evictable. Checkpoints contain self-contained sample bytes. Retained stores, file-backed batches, batches containing a sample with neither replay field, plans mixing routed and unrouted samples, and multimodal batches use the existing full-body path.
+* R3 has no rank-zero relay. The existing world collective waits for all consumers before one rank per data group issues deletes. On read error, the step fails collectively before releases. A failed transfer or a lost delivery acknowledgement can leave registrations pinned. Restart the affected job processes after ambiguous transport failures. Idle scratch buffers are evictable. Checkpoints contain self-contained sample bytes. Retained stores keep a durable copy and republish it on demand after releasing the live registration. A checkpoint file can share a batch with live samples. Vision models still need the full routing sequence before their internal CP split.
 
 ## Run in training
 
@@ -52,11 +52,89 @@ For each relay use its own `site`, `capacity_mib`, `protocol`, `engines`, `peers
 {"site":"train","protocol":"tcp","capacity_mib":4096,"cache_mib":768,"engines":1,"inflight":2}
 ```
 
-`capacity_mib` is per process and limits registered bytes. Leave headroom for other columns, transient copies and trainer tensors. For PP, configure `stages` on writers as lists of routing-layer IDs in each consumer's order and optionally set `target` to a list of trainer sites in stage order. The default is one stage. The optional `field_targets` independently routes token-aligned sampler support and 4 MiB blocks of token logprobs. The recipe does not produce dense vocabulary logits.
+`capacity_mib` is per process and limits registered bytes. Leave headroom for other columns, transient copies and trainer tensors. For PP, configure `stages` on writers as lists of routing-layer IDs in each consumer's order and optionally set `target` to a list of trainer sites in stage order. The default is one stage. Use `field_targets` to override individual field destinations. All other fields default to the final trainer site. The recipe does not produce dense vocabulary logits.
 
 The [two-host launcher](README.md) checks an actual engine probe, eight rank receipts per training step, policy versions and expert checksums. It uses a dedicated sync process on each host. Additional env worker pools require separate deployment.
 
+## Training trace tensors
+
+Set `PRL_R3_CONFIG` on the rollout store, env workers and trainer processes.
+Enable the [patched Master](master/README.md) on every participant for global
+capacity and path planning. Without a Master, each writer plans locally.
+This also applies to samples without routing or sampler support. For example,
+the writer can add these settings to the configuration above.
+
+```json
+{
+  "cp": 32, "chunks_per_cp": 4, "compression": "zstd", "zstd_workers": 4,
+  "field_targets": {"encoder_states": "train", "candidate_logits": "train", "sampler_support": "train"}
+}
+```
+
+Publish extra fields on the completed rollout branch before `PayloadHook.keep`.
+The producer must supply one row per original token, including context. For a
+ragged tensor, supply one count per token and flatten the entries in row order.
+
+```python
+from prime_rl.transports.r3p2p.tensors import attach_trace_tensor
+
+attach_trace_tensor(trace, branch.index, "encoder_states", states)  # [tokens, hidden]
+attach_trace_tensor(
+    trace, branch.index, "candidate_logits", logits, counts=counts, alignment="label"
+)
+```
+
+NumPy and PyTorch inputs are supported, including torch BF16. An integration
+can also supply `branch.encoder_states` or `branch.trace_tensors` directly.
+The hook consumes attached tensors and keeps only references in trace metadata.
+Do not put large tensors in arbitrary trace metadata. The stock Qwen recipe
+does not export encoder states or replace its trainable vision encoder.
+
+Each sequence uses up to `cp * chunks_per_cp` independent token ranges.
+Chunks have no rank assignment. The reader maps the actual CP slice to each
+document, fetches intersecting frames once per field and document, and clips
+after decompression. A label-aligned field starts one row ahead, matching
+the trainer's next-token shift. Missing fields and padding produce zero rows
+or zero counts. Repeated fields must agree on dtype, trailing shape and alignment.
+
+The trainer delivers rank-local CPU tensors in `trace_tensors` with shape
+`[1, rows, ...]` and ragged counts in `trace_tensor_counts` with shape
+`[1, local_tokens]`. Dense fields matching explicit model forward parameters
+are copied to the model device. To consume ragged fields or rename arguments,
+define a model adapter. For example, a decoder accepting these three arguments
+can implement the following method.
+
+```python
+def prepare_trace_inputs(self, values, counts, *, device):
+    return {
+        "encoder_states": values["encoder_states"].to(device),
+        "candidate_logits": values["candidate_logits"].to(device),
+        "candidate_counts": counts["candidate_logits"].to(device),
+    }
+```
+
+Unsupported arguments fail before forward. An adapter cannot overwrite existing
+model arguments. A model which shards vision inputs internally must handle the
+rank-local fields at its own shard boundary.
+
+Standard token columns with a common destination share frames. The trainer
+reads the requested prefix on each rank for global packing and loss masks.
+Credit and reference scores can be updated independently. Multimodal references
+are stored as chunked metadata and reconstructed in full. External image files
+remain in their original locations. Keep enough source capacity for live samples
+and enough CPU memory for decoded tensors. A large field can span multiple
+bounded Mooncake reads. Independent frames do not reduce decoded tensor size.
+For checkpointing and local HTTP publication, a generic tensor larger than
+1 GiB uses a list of binary parts, avoiding MessagePack's single-field size
+limit. These parts are independent of the token cuts used by Mooncake. The
+producer still materializes a complete sample in host memory.
+
 ## End-to-end timing
+
+The timings below predate general trace tensor support. They cover the stated
+R3 and sampler payloads only. New `bench_r3.py` runs include ordinary token
+traffic in measured reads and break it out in `requests.field_bytes`.
+
 
 Use `e2e_s` as the primary comparison within the same arrival window, host
 allocation and workload. [Historical CP timings](e2e-results.json) include
@@ -110,8 +188,7 @@ that interval in the trainer's packed view. The existing loss shifts the view
 once and selects its CP rows. Score centering needs the full sampler distribution
 for validation and the ragged gather. It opts into full reads on each rank.
 Dummy batches skip support reads. Each participating PP reader still receives
-its CP slice of support. The separate per-token `logprobs` column retains its
-existing whole-column behavior.
+its CP slice of support. The trainer still packs the global token logprobs before the CP split.
 
 ### Reproduce the CPU comparison
 

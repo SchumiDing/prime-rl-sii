@@ -81,7 +81,9 @@ from prime_rl.transports.batch.types import (
     SamplerSupport,
     TrainingSample,
 )
+from prime_rl.transports.r3p2p import tensors
 from prime_rl.transports.r3p2p.runtime import Reader, Writer, config, detach
+from prime_rl.transports.r3p2p.support import inline_support
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.pathing import confined, is_file_name
 
@@ -197,11 +199,11 @@ class PayloadServer:
 
     def __init__(self, bind_host: str, url_host: str | None = None):
         self.blobs: dict[str, bytes] = {}
-        self.r3 = Writer(config()) if os.getenv("PRL_R3_CONFIG") and type(self) is PayloadServer else None
+        self.r3 = Writer(config()) if os.getenv("PRL_R3_CONFIG") else None
         self.registrations = {}
         self.persisted: dict[str, Path] = {}
         """Where each blob was last persisted, so the next checkpoint links that file."""
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         server = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -264,9 +266,12 @@ class PayloadServer:
         entry = None
         if self.r3 is not None:
             body = _decoder.decode(blob)
-            if body.routed_experts is not None or body.sampler_support is not None:
-                entry = self.r3.put(body)
+            entry = self.r3.put(body)
+            try:
                 blob = _encoder.encode(detach(body, entry[1]))
+            except Exception:
+                self.r3.release(entry[0])
+                raise
         with self.lock:
             if self.r3 is not None and key in self.blobs:
                 if entry is not None:
@@ -288,19 +293,22 @@ class PayloadServer:
             if key not in self.blobs:
                 return False
             if key in self.registrations:
-                blob = _encoder.encode(detach(_decoder.decode(blob), self.registrations[key][1]))
+                body = _decoder.decode(blob)
+                self.r3.revise(self.registrations[key], body)
+                blob = _encoder.encode(detach(body, self.registrations[key][1]))
             self.blobs[key] = blob
             self.persisted.pop(key, None)
             return True
 
     def set_advantages(self, key: str, values: bytes) -> bool:
         """Credit a kept sample per token (`credited_body`). Whether it was still kept."""
-        if self.r3 is not None:
-            with self.lock:
-                blob = self.blobs.get(key)
-        else:
-            blob = self.get(key)
-        return blob is not None and self.replace(key, credited_body(blob, values, key))
+        with self.lock:
+            if self.r3 is not None and key in self.registrations:
+                body = self.r3.restore_columns(_decoder.decode(self.blobs[key]), self.registrations[key])
+                blob = _encoder.encode(body)
+            else:
+                blob = self.get(key)
+            return blob is not None and self.replace(key, credited_body(blob, values, key))
 
     def delete(self, key: str) -> None:
         with self.lock:
@@ -394,13 +402,57 @@ class RolloutStore(PayloadServer):
         except FileNotFoundError:
             return None
 
+    def descriptor(self, key):
+        # A restart can replay trained files after the first training pass released its pins.
+        with self.lock:
+            if self.r3 is not None and key not in self.registrations:
+                blob = self.get(key)
+                if blob is None:
+                    return None
+                super().put(key, blob)
+            return super().descriptor(key)
+
     def put(self, key: str, blob: bytes) -> None:
         path = self.path(key)
-        tmp = path.with_name(f".{key}.tmp")
+        tmp = path.with_name(f".{key}.{uuid.uuid4().hex}.tmp")
         tmp.write_bytes(blob)
-        tmp.rename(path)
+        try:
+            if self.r3 is not None:
+                super().put(key, blob)
+            try:
+                tmp.rename(path)
+            except Exception:
+                super().delete(key)
+                raise
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def set_advantages(self, key, values):
+        # Disk retains self-contained arrays through trainer checkpoint commit.
+        with self.lock:
+            blob = self.get(key)
+            return blob is not None and self.replace(key, credited_body(blob, values, key))
 
     def replace(self, key: str, blob: bytes) -> bool:
+        if self.r3 is not None:
+            with self.lock:
+                path = self.path(key)
+                if not path.is_file():
+                    return False
+                tmp = path.with_name(f".{key}.{uuid.uuid4().hex}.tmp")
+                try:
+                    tmp.write_bytes(blob)
+                    updated = super().replace(key, blob)
+                    try:
+                        tmp.replace(path)
+                    except Exception:
+                        # Recreate the descriptor from the last durable version on retry.
+                        if updated:
+                            super().delete(key)
+                        raise
+                finally:
+                    tmp.unlink(missing_ok=True)
+                return True
         # In place, never created: a blob unlinked after the open takes the write with it.
         try:
             fd = os.open(self.path(key), os.O_WRONLY | os.O_TRUNC)
@@ -412,18 +464,25 @@ class RolloutStore(PayloadServer):
 
     def delete(self, key: str) -> None:
         """Free a blob that will never ship. A trained blob stays until its step is committed."""
-        path = self.path(key)
-        if path.parent == self.live:
-            path.unlink(missing_ok=True)
+        with self.lock:
+            path = self.path(key)
+            if path.parent == self.live:
+                path.unlink(missing_ok=True)
+                super().delete(key)
 
     def persist_blob(self, key: str, path: Path) -> bool:
         return link_or_copy(self.path(key), path)
 
     def trained(self, trained: Trained) -> bool:
+        with self.lock:
+            return self._trained(trained)
+
+    def _trained(self, trained):
         if trained.ids:
             step_dir = self.directory / f"step_{trained.step}"
             step_dir.mkdir(exist_ok=True)
             for key in trained.ids:
+                super().delete(key)
                 path = self.path(key)
                 if path.parent != self.live:
                     continue
@@ -439,6 +498,9 @@ class RolloutStore(PayloadServer):
             if int(step_dir.name.removeprefix("step_")) <= trained.committed:
                 shutil.rmtree(step_dir, ignore_errors=True)
         with self.lock:
+            for key, step in self.steps.items():
+                if step <= trained.committed:
+                    super().delete(key)
             self.steps = {key: step for key, step in self.steps.items() if step > trained.committed}
         return True
 
@@ -464,13 +526,18 @@ class StoreWriter:
     def __init__(self, directory: Path, url: str):
         self.live = directory / "live"
         self.url = url
+        self.client = StoreClient(url) if os.getenv("PRL_R3_CONFIG") else None
 
     def put(self, key: str, blob: bytes) -> None:
+        if self.client is not None:
+            return self.client.put(key, blob)
         tmp = self.live / f".{key}.tmp"
         tmp.write_bytes(blob)
         tmp.rename(self.live / key)
 
     def delete(self, key: str) -> None:
+        if self.client is not None:
+            return self.client.delete(key)
         (self.live / key).unlink(missing_ok=True)
 
 
@@ -484,11 +551,23 @@ def _version_counts(versions: np.ndarray, selected: np.ndarray) -> dict[str, int
     return {str(int(value)): int(count) for value, count in zip(values, counts)}
 
 
-def encode_sample(sample: BranchSample) -> tuple[SampleBody, dict[str, Any]]:
+def encode_sample(sample: BranchSample, trace_tensors=None) -> tuple[SampleBody, dict[str, Any]]:
     """A branch sample as the body an env worker keeps, and the summary the orchestrator
     decides with: its token count, which arrays it holds, and per loss component how many of
     its tokens each policy version sampled."""
     branch, num_tokens = sample.branch, len(sample.token_ids)
+    extras = dict(getattr(branch, "trace_tensors", None) or {})
+    if (encoder := getattr(branch, "encoder_states", None)) is not None:
+        if "encoder_states" in extras:
+            raise ValueError("duplicate encoder_states")
+        extras["encoder_states"] = encoder
+    for name, tensor in (trace_tensors or {}).items():
+        if name in extras:
+            raise ValueError(f"duplicate trace tensor {name}")
+        extras[name] = tensor
+    extras = {name: tensors.as_tensor(value) for name, value in extras.items()}
+    for tensor in extras.values():
+        tensors.validate(tensor, num_tokens)
     support = None
     try:
         support = _encode_sampler_support(branch.sampler_support, num_tokens)
@@ -510,6 +589,7 @@ def encode_sample(sample: BranchSample) -> tuple[SampleBody, dict[str, Any]]:
         mm_refs=sample.mm_refs,
         routed_experts=_encode_routed_experts(branch.routed_experts, num_tokens),
         sampler_support=support,
+        trace_tensors=extras or None,
     )
     rl = sample.mask if sample.rl_weights is None else sample.mask & (sample.rl_weights != 0)
     loss = {"rl": _version_counts(sample.versions, rl)}
@@ -532,6 +612,8 @@ def encode_sample(sample: BranchSample) -> tuple[SampleBody, dict[str, Any]]:
 def _fields(body: SampleBody) -> set[str]:
     """The optional training arrays a body holds."""
     fields = {name for name in ("routed_experts", "sampler_support") if getattr(body, name) is not None}
+    if body.trace_tensors:
+        fields.update("trace:" + name for name in body.trace_tensors)
     if body.sampler_support is not None:
         if np.frombuffer(body.sampler_support.replayed, dtype=np.bool_).any():
             fields.add("sampler_support_replayed")
@@ -565,17 +647,21 @@ class PayloadHook:
         try:
             for _, trace in iter_trainable_traces([episode]):
                 references: dict[str, dict[str, Any]] = {}
+                attached = dict(trace.info.get(tensors.TRACE_TENSORS_KEY, {}) or {})
                 for sample in trace_to_samples(trace):
                     stamp_loss_routing(sample, action_loss_type)
-                    body, summary = encode_sample(sample)
+                    body, summary = encode_sample(sample, attached.pop(str(sample.branch.index), None))
                     key = f"{trace.id}-{sample.branch.index}"
                     self.server.put(key, _encoder.encode(body))
                     stored.append(key)
                     references[str(sample.branch.index)] = {"id": key, **summary}
                 # Every trainable trace names its samples, even none: the orchestrator tells a
                 # trace without samples from one whose worker kept nothing.
+                if attached:
+                    raise ValueError("trace tensors have no corresponding trainable branch")
                 trace.info[PAYLOAD_INFO_KEY] = {"url": self.server.url, "branches": references}
             for trace in episode.traces:
+                trace.info.pop(tensors.TRACE_TENSORS_KEY, None)
                 for node in trace.nodes:
                     node.routed_experts = node.sampler_support = None
                     node.reference_logprobs = node.loss_weights = None
@@ -917,46 +1003,62 @@ def _descriptor(url):
 
 
 def materialize_micro_batches(
-    plans: list[MicroBatchPlan], pool: ThreadPoolExecutor, reader: Reader | None = None
+    plans: list[MicroBatchPlan], pool: ThreadPoolExecutor, reader: Reader | None = None, *, cp_rank=0, cp_size=1
 ) -> Materialized:
     """Fetch the plans' sample bodies and build their micro batches. Never raises for a sample
     that could not be fetched through the legacy HTTP path. P2P errors are fatal because
     replay cannot substitute a stale or partial registration."""
     urls = sorted({sample_url(ref) for plan in plans for ref in plan.samples})
-    p2p = reader is not None and all(
-        len({"routed_experts" in ref.fields for ref in plan.samples}) == 1
-        and all(
-            not ref.images
-            and ("routed_experts" in ref.fields or "sampler_support" in ref.fields)
-            and not ref.url.startswith("file://")
-            for ref in plan.samples
-        )
-        for plan in plans
-    )
+    p2p = reader is not None
+    max_lengths = {}
+    for plan in plans:
+        for ref in plan.samples:
+            url = sample_url(ref)
+            max_lengths[url] = max(max_lengths.get(url, 0), ref.num_tokens)
+
+    def load(url):
+        if not p2p or url.startswith("file://"):
+            body = _fetch(url)
+            inline = (
+                {name: tensors.inline(t) for name, t in (body.trace_tensors or {}).items()} if body is not None else {}
+            )
+            manifest = dict(tensors=inline)
+            if p2p and body is not None:
+                if body.routed_experts is not None:
+                    manifest["inline_routes"] = body.routed_experts
+                if body.sampler_support is not None:
+                    manifest["support"] = inline_support(body.sampler_support)
+            return body, manifest
+        body, manifest = _descriptor(url)
+        return reader.with_fields(body, manifest, max_lengths[url]), manifest
+
+    entries = dict(zip(urls, pool.map(load, urls), strict=True))
+    bodies = {url: entry[0] for url, entry in entries.items()}
+    manifests_by_url = {url: entry[1] for url, entry in entries.items()}
+    del entries
+
+    def read_plan(plan):
+        manifests = [manifests_by_url[sample_url(ref)] for ref in plan.samples]
+        lengths = [ref.num_tokens for ref in plan.samples]
+        routes = support = None
+        if p2p and all("layout" in m or "inline_routes" in m for m in manifests):
+            # Vision models perform the CP split internally after constructing embeddings.
+            read = reader.packed_vision if any(ref.images for ref in plan.samples) else reader.packed
+            routes = RoutedExperts(*read(lengths, plan.padding, manifests))
+        if p2p and not plan.dummy and any("support" in m for m in manifests):
+            if any("sampler_support" in m.get("fields", {}) for m in manifests):
+                raise ValueError("mixed chunked and legacy sampler support in one micro batch")
+            support = reader.packed_support(lengths, plan.padding, manifests)
+        if p2p:
+            extras = reader.packed_tensors(lengths, plan.padding, manifests)
+        else:
+            extras = tensors.packed_tensors(lengths, plan.padding, manifests, cp_size, cp_rank, "packed", None, None)
+        return routes, support, extras
+
     if p2p:
-        entries = dict(zip(urls, pool.map(_descriptor, urls)))
-        bodies = {url: reader.with_fields(*entry) for url, entry in entries.items()}
-        manifests_by_url = {url: entry[1] for url, entry in entries.items()}
-        del entries
-
-        def read_plan(plan):
-            manifests = [manifests_by_url[sample_url(ref)] for ref in plan.samples]
-            lengths = [ref.num_tokens for ref in plan.samples]
-            routes = None
-            if "routed_experts" in plan.samples[0].fields:
-                routes = RoutedExperts(*reader.packed(lengths, plan.padding, manifests))
-            support = None
-            if not plan.dummy and any("support" in m for m in manifests):
-                if any("sampler_support" in m["fields"] for m in manifests):
-                    raise ValueError("mixed chunked and legacy sampler support in one micro batch")
-                support = reader.packed_support(lengths, plan.padding, manifests)
-            return routes, support
-
         # Keep a bounded number of independent rank reads in flight while the
         # trainer packs the other token streams. Consume results in planner order.
         pending = {i: pool.submit(read_plan, plan) for i, plan in enumerate(plans[: reader.inflight])}
-    else:
-        bodies = dict(zip(urls, pool.map(_fetch, urls)))
     built: list[list[TrainingSample | None]] = [
         [
             build_sample(body, ref, plan) if (body := bodies[sample_url(ref)]) is not None else None
@@ -993,13 +1095,13 @@ def materialize_micro_batches(
             result.unbuildable.append(index)
         if plan.dummy:
             micro_batch = make_dummy_batch(micro_batch)
-        if p2p:
-            routes, support = pending.pop(index).result()
-            if support is not None:
-                micro_batch.sampler_support = support
+        routes, support, micro_batch.trace_tensors = pending.pop(index).result() if p2p else read_plan(plan)
+        if support is not None:
+            micro_batch.sampler_support = support
         assert_token_arrays_aligned(micro_batch)
         if p2p:
-            micro_batch.routed_experts = routes
+            if routes is not None:
+                micro_batch.routed_experts = routes
             following = index + reader.inflight
             if following < len(plans):
                 pending[following] = pool.submit(read_plan, plans[following])

@@ -218,8 +218,9 @@ def test_shared_site_budget_and_read_rollback():
 
 def test_master_top_p_candidates_and_r3_rollback(master, monkeypatch):
     pytest.importorskip("mooncake.engine")
-    from prime_rl.transports.batch.types import RoutedExperts, SamplerSupport
+    from prime_rl.transports.batch.types import RoutedExperts, SampleBody, SamplerSupport
     from prime_rl.transports.r3p2p.runtime import Reader, Writer, new_pool
+    from prime_rl.transports.r3p2p.tensors import as_tensor
     from prime_rl.transports.r3p2p.transport import relay
 
     cfg, key = master
@@ -252,6 +253,34 @@ def test_master_top_p_candidates_and_r3_rollback(master, monkeypatch):
         with ThreadPoolExecutor(4) as pool:
             list(pool.map(consume, range(4)))
         assert sum(trainer.bytes.values()) == writer.publisher.pool.used
+        writer.release(pins)
+        assert writer.publisher.pool.used == staging.used == trainer.used == 0
+        assert staging.master.call("stats")["active"] == 0
+
+        # No router or sampler field. All ordinary columns and arbitrary
+        # tensors must use the same master reservations and release path.
+        states = np.random.default_rng(42).normal(size=(n, 12)).astype(np.float32)
+        extras = {"encoder_states": as_tensor(states), "invalid": as_tensor(states[:-1])}
+        body = SampleBody(bytes(4 * n), bytes(n), bytes(n), bytes(4 * n), bytes(4 * n), trace_tensors=extras)
+        with pytest.raises(ValueError):
+            writer.put(body)
+        assert writer.publisher.pool.used == staging.used == 0
+        del extras["invalid"]
+        pins, manifest = writer.put(body)
+        assert {r["site"] for r in manifest["tensors"]["encoder_states"]["placed"]} == {"fast"}
+        # Local scratch smaller than one compressed frame. Preserve the
+        # source and relay offsets on every bounded sub-read.
+        trainer.capacity = 16 << 10
+        for order in ("zigzag", "packed"):
+            before = sum(trainer.bytes.values())
+            for rank in range(4):
+                reader = Reader(trainer, rank, 4, order=order)
+                t = reader.packed_tensors([n], 0, [manifest])["encoder_states"]
+                indices = [rank, 7 - rank] if order == "zigzag" else [2 * rank, 2 * rank + 1]
+                assert t.data == states.reshape(8, -1, 12)[indices].tobytes()
+            assert sum(trainer.bytes.values()) - before == sum(
+                r["size"] for r in manifest["tensors"]["encoder_states"]["source"]
+            )
         writer.release(pins)
         assert writer.publisher.pool.used == staging.used == trainer.used == 0
         assert staging.master.call("stats")["active"] == 0

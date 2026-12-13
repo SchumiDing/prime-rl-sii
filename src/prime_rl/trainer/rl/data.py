@@ -58,6 +58,8 @@ class TensorMicroBatch(TypedDict):
     seq_lens: Int[Tensor, "segments"]
 
     # MoE router replay
+    trace_tensors: NotRequired[dict[str, Tensor]]
+    trace_tensor_counts: NotRequired[dict[str, Tensor]]
     routed_experts: Int[Tensor, "batch seq layers topk"] | None
 
     # Sampler support per token as CSR rows: token i owns entries support_offsets[i]:support_offsets[i + 1],
@@ -335,7 +337,8 @@ class DataLoader:
         full_support: bool = False,
     ):
         self.reader = None
-        if os.getenv("PRL_R3_CONFIG") and not config.retain:
+        self.cp_rank, self.cp_size = cp_rank, cp_size
+        if os.getenv("PRL_R3_CONFIG"):
             cfg = r3_config()
             self.reader = Reader(
                 new_pool(cfg),
@@ -416,7 +419,13 @@ class DataLoader:
         )
         start = time.perf_counter()
         try:
-            materialized = materialize_micro_batches(plans, self.payload_pool, self.reader)
+            materialized = materialize_micro_batches(
+                plans,
+                self.payload_pool,
+                self.reader,
+                cp_rank=getattr(self, "cp_rank", 0),
+                cp_size=getattr(self, "cp_size", 1),
+            )
             if self.reader is not None:
                 self.reader.record_step(step, self.world.rank, materialized.micro_batches)
         except Exception as exc:
@@ -477,6 +486,17 @@ class DataLoader:
                 .unsqueeze(0)
             )
         support = _decode_support(micro_batch.sampler_support)
+        extras, counts = {}, {}
+        for name, t in (micro_batch.trace_tensors or {}).items():
+            dtype = _torch_dtype(t.dtype)
+            values = (
+                torch.frombuffer(bytearray(t.raw), dtype=dtype).reshape(t.shape)
+                if t.nbytes
+                else torch.empty(t.shape, dtype=dtype)
+            )
+            extras[name] = values.unsqueeze(0)
+            if t.counts is not None:
+                counts[name] = torch.frombuffer(bytearray(t.counts), dtype=torch.int32).unsqueeze(0)
 
         def stream(name: str, dtype: type[np.generic]) -> Tensor | None:
             """A per-token stream as a [1, seq] tensor: one numpy copy out of the received frame
@@ -503,6 +523,8 @@ class DataLoader:
             mm_refs=micro_batch.mm_refs,
             mm_token_type_ids=stream("mm_token_type_ids", np.int64),
             routed_experts=routed_experts,
+            trace_tensors=extras,
+            trace_tensor_counts=counts,
             **support,
             rl_weights=stream("rl_weights", np.float32),
             ce_weights=stream("ce_weights", np.float32),

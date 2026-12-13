@@ -596,6 +596,8 @@ def train(config: TrainerConfig):
                     seq_lens_are_pre_shard=seq_lens_are_pre_shard,
                     routed_experts=routed_experts,
                     support=label_support,
+                    trace_tensors=micro_batch.get("trace_tensors"),
+                    trace_tensor_counts=micro_batch.get("trace_tensor_counts"),
                 )
 
             if out.get("logprobs") is None:
