@@ -189,3 +189,70 @@ def test_invalid_zstd_workers(workers):
 
     with pytest.raises(ValueError, match="zstd_workers"):
         FrameCompressor(workers)
+
+
+@pytest.mark.parametrize("multiplier", [1, 2, 3, 4, 8, 16])
+@pytest.mark.parametrize("order", ["packed", "zigzag"])
+def test_ragged_support_label_ownership(order, multiplier):
+    from prime_rl.transports.batch.types import SamplerSupport
+    from prime_rl.transports.r3p2p.support import label_ranges, pack_support, read_support
+
+    # Include non-empty first rows, an absent document and one-token chunks.
+    lengths = [16, 8, 24]
+    buffers = {}
+    manifests = []
+    rows = []
+    for doc, n in enumerate(lengths):
+        if doc == 1:
+            manifests.append({})
+            rows.extend([[] for _ in range(n)])
+            continue
+        entries = [[doc * 1000 + 10 * j + k for k in range((j + 2) % 4)] for j in range(n)]
+        rows.extend(entries)
+        counts = np.array(list(map(len, entries)), np.int32)
+        support = SamplerSupport(
+            np.array(sum(entries, []), np.int32).tobytes(), counts.tobytes(), (counts > 0).tobytes()
+        )
+        data, spans, meta = pack_support(support, 3, multiplier, "train")
+        parts = []
+        for a, size, dst in spans:
+            assert dst == "train"
+            key = len(buffers) + 1
+            buffers[key] = data[a : a + size].tobytes()
+            parts.append(dict(site="a", session="s", address=key, size=size))
+        manifests.append(dict(support=dict(meta, source=parts, placed=parts, compression="none")))
+
+    def fetch(placed, source):
+        assert len(set(placed)) == len(placed)
+        return b"".join(buffers[p.address] for p in source)
+
+    for rank in range(4):
+        intervals = label_ranges(lengths, 0, 4, rank, order, False)
+        actual = read_support(lengths, 0, manifests, intervals, fetch, None)
+        if order == "packed":
+            owners = np.repeat(np.arange(4), 12)
+        else:
+            owners = np.concatenate([np.repeat([0, 1, 2, 3, 3, 2, 1, 0], n // 8) for n in lengths])
+        expected = [row if i and owners[i - 1] == rank else [] for i, row in enumerate(rows)]
+        np.testing.assert_array_equal(np.frombuffer(actual.counts, np.int32), list(map(len, expected)))
+        np.testing.assert_array_equal(np.frombuffer(actual.ids, np.int32), sum(expected, []))
+        np.testing.assert_array_equal(np.frombuffer(actual.replayed, np.bool_), list(map(bool, expected)))
+        assert actual.logprobs is None
+
+
+def test_invalid_support_frames():
+    from prime_rl.transports.batch.types import SamplerSupport
+    from prime_rl.transports.r3p2p.support import pack_support, read_support
+
+    counts = np.array([0, 1], np.int32).tobytes()
+    for support in [
+        SamplerSupport(b"", counts, bytes(2)),
+        SamplerSupport(bytes(4), counts, bytes(2), bytes(3)),
+        SamplerSupport(bytes(4), counts, b""),
+    ]:
+        with pytest.raises(ValueError):
+            pack_support(support, 1, 1, "train")
+    _, _, meta = pack_support(SamplerSupport(bytes(4), counts, bytes(2)), 1, 1, "train")
+    meta.update(source=[], placed=[])
+    with pytest.raises(ValueError, match="incomplete"):
+        read_support([2], 0, [dict(support=meta)], [(0, 2)], None, None)

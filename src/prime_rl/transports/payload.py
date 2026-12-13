@@ -264,7 +264,7 @@ class PayloadServer:
         entry = None
         if self.r3 is not None:
             body = _decoder.decode(blob)
-            if body.routed_experts is not None:
+            if body.routed_experts is not None or body.sampler_support is not None:
                 entry = self.r3.put(body)
                 blob = _encoder.encode(detach(body, entry[1]))
         with self.lock:
@@ -924,9 +924,14 @@ def materialize_micro_batches(
     replay cannot substitute a stale or partial registration."""
     urls = sorted({sample_url(ref) for plan in plans for ref in plan.samples})
     p2p = reader is not None and all(
-        not ref.images and "routed_experts" in ref.fields and not ref.url.startswith("file://")
+        len({"routed_experts" in ref.fields for ref in plan.samples}) == 1
+        and all(
+            not ref.images
+            and ("routed_experts" in ref.fields or "sampler_support" in ref.fields)
+            and not ref.url.startswith("file://")
+            for ref in plan.samples
+        )
         for plan in plans
-        for ref in plan.samples
     )
     if p2p:
         entries = dict(zip(urls, pool.map(_descriptor, urls)))
@@ -937,7 +942,15 @@ def materialize_micro_batches(
         def read_plan(plan):
             manifests = [manifests_by_url[sample_url(ref)] for ref in plan.samples]
             lengths = [ref.num_tokens for ref in plan.samples]
-            return RoutedExperts(*reader.packed(lengths, plan.padding, manifests))
+            routes = None
+            if "routed_experts" in plan.samples[0].fields:
+                routes = RoutedExperts(*reader.packed(lengths, plan.padding, manifests))
+            support = None
+            if not plan.dummy and any("support" in m for m in manifests):
+                if any("sampler_support" in m["fields"] for m in manifests):
+                    raise ValueError("mixed chunked and legacy sampler support in one micro batch")
+                support = reader.packed_support(lengths, plan.padding, manifests)
+            return routes, support
 
         # Keep a bounded number of independent rank reads in flight while the
         # trainer packs the other token streams. Consume results in planner order.
@@ -980,9 +993,13 @@ def materialize_micro_batches(
             result.unbuildable.append(index)
         if plan.dummy:
             micro_batch = make_dummy_batch(micro_batch)
+        if p2p:
+            routes, support = pending.pop(index).result()
+            if support is not None:
+                micro_batch.sampler_support = support
         assert_token_arrays_aligned(micro_batch)
         if p2p:
-            micro_batch.routed_experts = pending.pop(index).result()
+            micro_batch.routed_experts = routes
             following = index + reader.inflight
             if following < len(plans):
                 pending[following] = pool.submit(read_plan, plans[following])

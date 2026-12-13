@@ -11,7 +11,7 @@ The experiment uses the Mooncake Transfer Engine directly. In the [Python bindin
 * The rollout worker's `PayloadServer.put` registers an immutable sample and publishes its descriptor only after all staging reads have completed. Each writer, relay and trainer process has a bounded pool of registered memory. The writer keeps the original for checkpointing and ordinary HTTP reads. HTTP carries descriptors and remaining columns.
 * A directed edge has serialization time in seconds equal to bytes divided by `mib_s * 2**20`. Departure is the later of arrival and the link's next available time, plus `queue_ms`. Propagation follows serialization. FIFO Dijkstra minimizes predicted arrival for each chunk. Virtual reservations are shared among concurrent calls on a writer. They describe predicted contention, with no cluster-wide telemetry. Equal paths are grouped into one batch per hop. A direct route leaves data at source. On a longer route, each intermediate pool pulls its parts and the trainer pulls from the last intermediate. Capacity exhaustion fails the put.
 * Stage-major R3 storage supports arbitrary ordered lists of layer IDs. For a writer configured with `cp=N` and `chunks_per_cp=K` (default 2), each stage has up to K × N logical ranges per document. Cut i is at `floor(i * tokens / (K * N))`. This stores no rank assignment. A consumer can use a different CP degree. The rank reads byte intersections in consumer order, including truncation and repeated padding. The recipe uses Prime's contiguous `setup_cp_params` layout. The separate `Reader(order="zigzag")` option maps aligned documents to chunks `r` and `2*cp-1-r`. Only use that option with matching token order. The transport does not change attention or implement a PP model scheduler.
-* R3 has no rank-zero relay. The existing world collective waits for all consumers before one rank per data group issues deletes. On read error, the step fails collectively before releases. A failed transfer or a lost delivery acknowledgement can leave registrations pinned. Restart the affected job processes after ambiguous transport failures. Idle scratch buffers are evictable. Checkpoints contain self-contained sample bytes. Retained stores, file-backed batches, mixed non-R3 batches and multimodal batches use the existing full-body path.
+* R3 has no rank-zero relay. The existing world collective waits for all consumers before one rank per data group issues deletes. On read error, the step fails collectively before releases. A failed transfer or a lost delivery acknowledgement can leave registrations pinned. Restart the affected job processes after ambiguous transport failures. Idle scratch buffers are evictable. Checkpoints contain self-contained sample bytes. Retained stores, file-backed batches, batches containing a sample with neither replay field, plans mixing routed and unrouted samples, and multimodal batches use the existing full-body path.
 
 ## Run in training
 
@@ -52,9 +52,108 @@ For each relay use its own `site`, `capacity_mib`, `protocol`, `engines`, `peers
 {"site":"train","protocol":"tcp","capacity_mib":4096,"cache_mib":768,"engines":1,"inflight":2}
 ```
 
-`capacity_mib` is per process and limits registered bytes. Leave headroom for other columns, transient copies and trainer tensors. For PP, configure `stages` on writers as lists of routing-layer IDs in each consumer's order and optionally set `target` to a list of trainer sites in stage order. The default is one stage. The optional `field_targets` independently routes 4 MiB blocks of sampler support (including recorded head logprobs) and token logprobs. Each rank still consumes these columns in full before shifting labels. The recipe does not produce dense vocabulary logits.
+`capacity_mib` is per process and limits registered bytes. Leave headroom for other columns, transient copies and trainer tensors. For PP, configure `stages` on writers as lists of routing-layer IDs in each consumer's order and optionally set `target` to a list of trainer sites in stage order. The default is one stage. The optional `field_targets` independently routes token-aligned sampler support and 4 MiB blocks of token logprobs. The recipe does not produce dense vocabulary logits.
 
 The [two-host launcher](README.md) checks an actual engine probe, eight rank receipts per training step, policy versions and expert checksums. It uses a dedicated sync process on each host. Additional env worker pools require separate deployment.
+
+## End-to-end timing
+
+Use `e2e_s` as the primary comparison within the same arrival window, host
+allocation and workload. [Historical CP timings](e2e-results.json) include
+the scheduled arrival window and setup before the first trainer read.
+[Top-p and joint timings](topp-results.json) also report E2E in seconds.
+
+* `wall` measures from scheduled publication start until all trainers finish
+  reading and verifying. Concurrent reads overlap publication. The multi-host
+  harness excludes the common cleanup after all modes run.
+* `shared_setup` estimates a separately replayed mode by adding its measured
+  read time to the first mode's start offset. This includes waiting for the
+  writers, fixture preparation and process warmup once. Even direct reads
+  share the staged publication. The diagnostic `write_plus_read_s` omits the
+  gap between the last write and the first read.
+* `phase_sum` adds the Master benchmark's historical `publish_s` and
+  `consume_s`. It includes per-batch release and excludes accounting in
+  between. New runs measure wall time through the last batch release.
+
+The timing files identify the replay mode and the source result file.
+The original three producer, single trainer runs use CP4. Four trainer hosts
+use CP32. Weight transfer uses sender-to-final-acknowledgement elapsed time.
+Solver and compression-only timings describe individual components.
+
+## Top-p replay
+
+Set `top_p = 0.95` in the existing `[orchestrator.train.sampling]` table and use a
+positive temperature. The RL entrypoint enables sampling mask capture for managed
+inference. For standalone inference set `enable_return_sampling_mask = true`.
+Keep `PRL_R3_CONFIG` on both sides. The transport works with or without router replay.
+A writer can use these options alongside its existing site and master settings.
+
+```json
+{"cp":32, "chunks_per_cp":4, "compression":"zstd", "zstd_workers":4,
+ "support_compression":"zstd", "field_targets":{"sampler_support":"train"}}
+```
+
+Each sample stores its counts, replay flags, candidate IDs and optional per-ID
+logprobs in token-aligned CSR frames. The writer shifts interior cuts by one row
+for next-token prediction. The first row remains available for checkpoint and
+full reads. The last PP target is the default support destination. Set
+`field_targets.sampler_support` to override it. The optional `support_compression`
+inherits `compression`. Use `"none"` to keep support raw when R3 uses Zstd. Both
+fields share a writer's compressor and use the same placement and capacity
+accounting. Update writers and trainers together before starting a job.
+
+The trainer requests whole intersecting frames once per rank, even if both
+zigzag slices are in the same frame. Adjacent ranks can still share a boundary
+frame. Candidates outside the local label interval stay out of the transfer
+unless they share a requested frame. Counts and flags are zero-filled outside
+that interval in the trainer's packed view. The existing loss shifts the view
+once and selects its CP rows. Score centering needs the full sampler distribution
+for validation and the ragged gather. It opts into full reads on each rank.
+Dummy batches skip support reads. Each participating PP reader still receives
+its CP slice of support. The separate per-token `logprobs` column retains its
+existing whole-column behavior.
+
+### Reproduce the CPU comparison
+
+Follow the [master build instructions](master/README.md) and set `R3_MASTER_BIN`.
+The benchmark launches a private patched master. Run each command separately.
+
+```bash
+bench=(uv run --no-sync python dev/setup/qwen36-r3-rdma/bench_master.py
+       --binary "$R3_MASTER_BIN" --samples 512 --window 30 --multiplier 4 --zstd-workers 4)
+"${bench[@]}" --payload topp --compression zstd --uncut
+"${bench[@]}" --payload topp --compression none
+"${bench[@]}" --payload topp --compression zstd
+"${bench[@]}" --payload both --compression zstd
+"${bench[@]}" --payload topp --order packed --compression zstd --uncut
+"${bench[@]}" --payload topp --order packed --compression none
+"${bench[@]}" --payload topp --order packed --compression zstd
+```
+
+[Run counters](topp-results.json) cover one CPU host running Mooncake TCP over
+loopback, three producer sites, one 1 GiB relay, four trainer pools and 32
+logical CP ranks. Configured directed link costs drive the master's choices.
+The host does not impose those delays on TCP. Each run publishes the same
+512 shuffled 256–512 Ki-token documents with four producer threads and a
+30-second uniform arrival schedule. The read phase starts after all writes
+finish and uses 128 four-document batches. Per-document zigzag is the benchmark
+default. Training uses contiguous packed CP. The single-frame control sets the
+writer's CP hint and multiplier to one while retaining 32 consumers.
+
+`publish_s` includes waiting for arrivals, queueing, fixture generation, reference
+hashing, encoding, placement and staging. `put_worker_s` sums only concurrent
+writer calls and can exceed elapsed time. `read_verify_s` includes trainer reads,
+decompression, assembly and SHA-256 checks. `consume_s` also includes release.
+`read_bytes` counts trainer data transfers only. The timed paths use
+`Writer.put`, `Reader.packed_support` and, for joint replay, `Reader.packed`.
+HTTP descriptors, the model and accelerator kernels are outside this timing.
+
+The synthetic fixture leaves the first quarter of each document empty. Other
+rows use the smallest K covering 0.95 of a geometric distribution with a
+per-token decay sampled uniformly from 0.1 to 0.9. IDs are synthetic and
+distinct within each row. Per-candidate logprobs are omitted in timing and
+covered by the live integration tests. Candidate entropy and width affect both
+compression and runtime. Measure on representative traces before choosing a codec.
 
 ## Weight synchronization in training
 
@@ -193,7 +292,7 @@ run_r3_cpu bench_r3.py "$zstd_one" --trainers "$trainers" --rank-processes --fou
 
 ## Optional per-chunk zstd
 
-Set `"compression":"zstd"` in a producer's `PRL_R3_CONFIG`. Default `"none"` enables exact byte subranges. Readers recognize the codec in each manifest, so both representations may coexist within a batch. Compression is limited to routed experts. This uses the sparse delta codec settings in the parent experiment (pyzstd level 1 with frame checksums). The parent R3 path sent uncompressed routes.
+Set `"compression":"zstd"` in a producer's `PRL_R3_CONFIG`. Default `"none"` enables exact byte subranges for routed experts. Ragged support always uses complete frames. Readers recognize the codec in each manifest, so both representations may coexist within a batch. Both routed experts and sampler support use the sparse delta codec settings in the parent experiment (pyzstd level 1 with frame checksums). The parent R3 path sent uncompressed routes.
 
 Each stage is cut in token space first. The producer concatenates independent frames into one registration, using compressed sizes for routing and registration. The trainer fetches each intersecting frame, checks its length and checksum, decompresses and selects the requested bytes. Packed boundaries can cause duplicate frame transfers. Retained checkpoint bytes are restored in original token and layer order.
 

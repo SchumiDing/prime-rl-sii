@@ -37,6 +37,7 @@ apply_tree qwen-sync-r3.patch "$run_tree"
 echo "Prepared runtime $run_tree at $runtime"
 
 git -C "$runtime" apply --index "$here/patches/mooncake-r3.patch"
+git -C "$runtime" apply --index "$here/patches/mooncake-topp.patch"
 dest=src/prime_rl/transports/r3p2p
 mkdir -p "$runtime/$dest"
 cp "$repository/$dest"/*.py "$runtime/$dest/"

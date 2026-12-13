@@ -94,7 +94,16 @@ def test_live_rank_views_and_checkpoint(tmp_path, monkeypatch, compression):
             actual = np.frombuffer(mb.routed_experts.data, np.int16).reshape(mb.routed_experts.shape)
             np.testing.assert_array_equal(actual, np.split(expected, 2)[rank][:, stages[stage], :])
             np.testing.assert_array_equal(np.frombuffer(mb.inference_logprobs, np.float32)[:28], -1.0)
-            assert len(mb.sampler_support.counts) == 32 * 4
+            # Label position 15 consumes the first row of the next document.
+            ids = np.concatenate([np.arange(16), np.arange(12)])
+            begin, end = 16 * rank + 1, min(28, 16 * rank + 17)
+            rows = np.zeros(32, dtype=np.int32)
+            rows[begin:end] = 1
+            support = mb.sampler_support
+            np.testing.assert_array_equal(np.frombuffer(support.counts, np.int32), rows)
+            np.testing.assert_array_equal(np.frombuffer(support.replayed, np.bool_), rows.astype(bool))
+            np.testing.assert_array_equal(np.frombuffer(support.ids, np.int32), ids[begin:end])
+            assert support.logprobs == bytes(4 * (end - begin))
 
         with ThreadPoolExecutor(4) as executor:
             list(executor.map(consume, [(p, r) for p in range(2) for r in range(2)]))
@@ -237,3 +246,85 @@ def test_whole_frame_is_fetched_once_for_both_zigzag_intervals(monkeypatch):
     finally:
         writer.release(pins)
         writer.publisher.workers.shutdown()
+
+
+@pytest.mark.parametrize("codec", ["none", "zstd"])
+def test_top_p_only_packed_labels_and_full_distribution(tmp_path, monkeypatch, codec):
+    host = "127.0.0.1"
+    cfg = dict(
+        site="rollout",
+        compression="none" if codec == "zstd" else "zstd",
+        support_compression=codec,
+        target="trainer",
+        capacity_mib=8,
+        cp=3,
+        chunks_per_cp=3,
+        links=[dict(src="rollout", dst="trainer", latency_ms=1, mib_s=1000)],
+    )
+    path = tmp_path / "top-p.json"
+    path.write_text(json.dumps(cfg))
+    monkeypatch.setenv("PRL_R3_CONFIG", str(path))
+    monkeypatch.setenv("PRL_NODE_IP", host)
+    server = PayloadServer(host)
+    pool = Pool("trainer", host, 8 << 20)
+    refs = []
+    try:
+        for i, n in enumerate((19, 13)):
+            key = f"support{i}"
+            counts = np.arange(n, dtype=np.int32) % 5
+            replayed = counts > 0
+            ids = np.arange(counts.sum(), dtype=np.int32) + i * 100
+            support = SamplerSupport(
+                ids.tobytes(),
+                counts.tobytes(),
+                replayed.tobytes(),
+                None if i else (-ids.astype(np.float32)).tobytes(),
+            )
+            body = SampleBody(
+                bytes(n * 4),
+                replayed.tobytes(),
+                replayed.tobytes(),
+                bytes(n * 4),
+                bytes(n * 4),
+                sampler_support=support,
+            )
+            server.put(key, msgspec.msgpack.encode(body))
+            manifest = server.registrations[key][1]
+            assert manifest["support"]["compression"] == codec and "layout" not in manifest
+            assert len(manifest["support"]["source"]) == 9
+            assert msgspec.msgpack.decode(server.blobs[key], type=SampleBody).sampler_support is None
+            refs.append(
+                SampleRef(server.url, key, n - 1, "math", key, 0, 1.0, advantage=1.0, fields=["sampler_support"])
+            )
+        plan = MicroBatchPlan(refs, 0, 0, padding=2)
+        with ThreadPoolExecutor(2) as fetch:
+
+            def pack(reader, row=plan):
+                return materialize_micro_batches([row], fetch, reader).micro_batches[0].sampler_support
+
+            # Reference is the unsharded checkpoint/HTTP path with ordinary packing and padding.
+            full = pack(None)
+            assert pack(Reader(pool, 1, 4, full_support=True)) == full
+            assert pack(Reader(pool, 0, 1)) == full
+            counts = np.frombuffer(full.counts, np.int32)
+            offsets = np.cumsum([0, *counts]) * 4
+            for rank in range(4):
+                local = pack(Reader(pool, rank, 4))
+                start, end = rank * 8 + 1, min(rank * 8 + 9, 32)
+                expected = np.zeros(32, np.int32)
+                expected[start:end] = counts[start:end]
+                span = slice(offsets[start], offsets[end])
+                assert local.ids == full.ids[span]
+                assert local.logprobs == full.logprobs[span]
+                assert local.counts == expected.tobytes()
+                assert local.replayed == (expected > 0).tobytes()
+            before = dict(pool.bytes)
+            assert pack(Reader(pool, 1, 4), msgspec.structs.replace(plan, dummy=True)) is None
+            assert before == dict(pool.bytes)
+    finally:
+        for key in list(server.blobs):
+            server.delete(key)
+        pool.drain()
+        server.http.shutdown()
+        server.http.server_close()
+    assert not server.r3.publisher.pool.used and not pool.used

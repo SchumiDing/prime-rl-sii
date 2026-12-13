@@ -309,7 +309,10 @@ def consume(args, pool, start):
         )
         assert len(set(processes.map(warm_rank, range(LOCAL_RANKS)))) == LOCAL_RANKS
 
+    first_read = None
+
     def measure(mode):
+        nonlocal first_read
         ranks = range(args.cp)
         if args.trainers > 1:
             node = SITES.index(args.site) - 3
@@ -403,10 +406,20 @@ def consume(args, pool, start):
                     host_seconds=[r["seconds"] for r in group],
                     start_skew_ms=(max(r["start"] for r in group) - begin) * 1000,
                 )
-                write(folder / f"{mode}.json", result)
-            wait(folder / f"{mode}.json")
-        else:
+        if args.site == "train":
+            # Modes replay one publication. Keep setup once and avoid billing earlier
+            # control reads to subsequent modes. Overlap starts before publication.
+            if first_read is None:
+                first_read = result["start"]
+                result["e2e_s"] = result["finish"] - start
+                result["e2e_basis"] = "wall"
+            else:
+                result["e2e_s"] = first_read - start + result["seconds"]
+                result["e2e_basis"] = "shared_setup"
+            result["first_read_offset_s"] = first_read - start
             write(folder / f"{mode}.json", result)
+        if args.trainers > 1:
+            wait(folder / f"{mode}.json")
         print(result, flush=True)
 
     for mode in ["routed"] if args.overlap else args.modes:

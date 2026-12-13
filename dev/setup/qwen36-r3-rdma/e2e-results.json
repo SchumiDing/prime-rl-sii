@@ -1,0 +1,849 @@
+{
+  "units": "seconds",
+  "wall": "First replay finish minus scheduled rollout start. Includes preparation. For q35-pipeline the read and write intervals overlap.",
+  "shared_setup": "First replay start minus scheduled rollout start plus the chosen replay duration. Excludes earlier comparison reads. Estimate, not an independent wall measurement.",
+  "phase_sum": "Master publish_s + consume_s, includes per-batch release, omits accounting between phases. Top-p rows in topp-results.json use the same formula.",
+  "write_plus_read_s": "Diagnostic only. Excludes trainer preparation after last commit. Not available for overlap.",
+  "multi_host_r3": {
+    "mix-cp4-k2": {
+      "source": "variable-results.json",
+      "cp": 4,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 151.57032561302185,
+      "first_read_offset_s": 218.93205952644348,
+      "first_mode": "direct",
+      "modes": {
+        "routed": {
+          "e2e_s": 252.02328860014677,
+          "e2e_basis": "shared_setup",
+          "read_s": 33.09122907370329,
+          "write_plus_read_s": 184.66155468672514
+        },
+        "zigzag": {
+          "e2e_s": 253.87319247797132,
+          "e2e_basis": "shared_setup",
+          "read_s": 34.941132951527834,
+          "write_plus_read_s": 186.51145856454968
+        },
+        "whole": {
+          "e2e_s": 257.4074374586344,
+          "e2e_basis": "shared_setup",
+          "read_s": 38.475377932190895,
+          "write_plus_read_s": 190.04570354521275
+        },
+        "direct": {
+          "e2e_s": 382.6336398124695,
+          "e2e_basis": "wall",
+          "read_s": 163.70128164067864,
+          "write_plus_read_s": 315.2716072537005
+        },
+        "placed-full": {
+          "e2e_s": 341.5124200619757,
+          "e2e_basis": "shared_setup",
+          "read_s": 122.58036053553224,
+          "write_plus_read_s": 274.1506861485541
+        }
+      }
+    },
+    "mix-cp4-k3": {
+      "source": "variable-results.json",
+      "cp": 4,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 151.14249277114868,
+      "first_read_offset_s": 164.61929035186768,
+      "first_mode": "routed",
+      "modes": {
+        "routed": {
+          "e2e_s": 198.40848588943481,
+          "e2e_basis": "wall",
+          "read_s": 33.788936994969845,
+          "write_plus_read_s": 184.93142976611853
+        },
+        "zigzag": {
+          "e2e_s": 200.78310837224126,
+          "e2e_basis": "shared_setup",
+          "read_s": 36.16381802037358,
+          "write_plus_read_s": 187.30631079152226
+        },
+        "whole": {
+          "e2e_s": 203.5855904109776,
+          "e2e_basis": "shared_setup",
+          "read_s": 38.966300059109926,
+          "write_plus_read_s": 190.1087928302586
+        },
+        "whole-zigzag": {
+          "e2e_s": 212.410571962595,
+          "e2e_basis": "shared_setup",
+          "read_s": 47.79128161072731,
+          "write_plus_read_s": 198.933774381876
+        }
+      }
+    },
+    "mix-cp4-k4": {
+      "source": "variable-results.json",
+      "cp": 4,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 151.14262509346008,
+      "first_read_offset_s": 162.7121033668518,
+      "first_mode": "routed",
+      "modes": {
+        "routed": {
+          "e2e_s": 196.0809507369995,
+          "e2e_basis": "wall",
+          "read_s": 33.36850405484438,
+          "write_plus_read_s": 184.51112914830446
+        },
+        "zigzag": {
+          "e2e_s": 197.46126924827695,
+          "e2e_basis": "shared_setup",
+          "read_s": 34.74916588142514,
+          "write_plus_read_s": 185.89179097488523
+        },
+        "whole": {
+          "e2e_s": 202.3213664330542,
+          "e2e_basis": "shared_setup",
+          "read_s": 39.6092630662024,
+          "write_plus_read_s": 190.75188815966249
+        }
+      }
+    },
+    "mix-cp4-k8": {
+      "source": "variable-results.json",
+      "cp": 4,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 151.23124718666077,
+      "first_read_offset_s": 164.54758763313293,
+      "first_mode": "routed",
+      "modes": {
+        "routed": {
+          "e2e_s": 198.84712886810303,
+          "e2e_basis": "wall",
+          "read_s": 34.29922325536609,
+          "write_plus_read_s": 185.53047044202685
+        },
+        "zigzag": {
+          "e2e_s": 200.88763504102826,
+          "e2e_basis": "shared_setup",
+          "read_s": 36.34004740789533,
+          "write_plus_read_s": 187.5712945945561
+        },
+        "whole": {
+          "e2e_s": 203.95775520429015,
+          "e2e_basis": "shared_setup",
+          "read_s": 39.41016757115722,
+          "write_plus_read_s": 190.64141475781798
+        }
+      }
+    },
+    "mix-cp4-k16": {
+      "source": "variable-results.json",
+      "cp": 4,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 151.18301033973694,
+      "first_read_offset_s": 166.23531675338745,
+      "first_mode": "routed",
+      "modes": {
+        "routed": {
+          "e2e_s": 200.75012254714966,
+          "e2e_basis": "wall",
+          "read_s": 34.51448842138052,
+          "write_plus_read_s": 185.69749876111746
+        },
+        "zigzag": {
+          "e2e_s": 203.2997475154698,
+          "e2e_basis": "shared_setup",
+          "read_s": 37.06443076208234,
+          "write_plus_read_s": 188.24744110181928
+        },
+        "whole": {
+          "e2e_s": 204.98511520400643,
+          "e2e_basis": "shared_setup",
+          "read_s": 38.74979845061898,
+          "write_plus_read_s": 189.93280879035592
+        }
+      }
+    },
+    "mix-cp32-k2": {
+      "source": "variable-results.json",
+      "cp": 32,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 151.48414826393127,
+      "first_read_offset_s": 232.0637948513031,
+      "first_mode": "direct",
+      "modes": {
+        "routed": {
+          "e2e_s": 279.3039526939392,
+          "e2e_basis": "shared_setup",
+          "read_s": 47.24015784263611,
+          "write_plus_read_s": 198.72430610656738
+        },
+        "zigzag": {
+          "e2e_s": 265.1949853897095,
+          "e2e_basis": "shared_setup",
+          "read_s": 33.13119053840637,
+          "write_plus_read_s": 184.61533880233765
+        },
+        "whole": {
+          "e2e_s": 267.7087707519531,
+          "e2e_basis": "shared_setup",
+          "read_s": 35.644975900650024,
+          "write_plus_read_s": 187.1291241645813
+        },
+        "direct": {
+          "e2e_s": 402.76854610443115,
+          "e2e_basis": "wall",
+          "read_s": 170.70475125312805,
+          "write_plus_read_s": 322.1888995170593
+        },
+        "placed-full": {
+          "e2e_s": 1170.8335967063904,
+          "e2e_basis": "shared_setup",
+          "read_s": 938.7698018550873,
+          "write_plus_read_s": 1090.2539501190186
+        }
+      }
+    },
+    "mix-cp32-k3": {
+      "source": "variable-results.json",
+      "cp": 32,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 151.25916624069214,
+      "first_read_offset_s": 174.08166337013245,
+      "first_mode": "routed",
+      "modes": {
+        "routed": {
+          "e2e_s": 206.16129398345947,
+          "e2e_basis": "wall",
+          "read_s": 32.079630613327026,
+          "write_plus_read_s": 183.33879685401917
+        },
+        "zigzag": {
+          "e2e_s": 206.0728554725647,
+          "e2e_basis": "shared_setup",
+          "read_s": 31.99119210243225,
+          "write_plus_read_s": 183.2503583431244
+        },
+        "whole": {
+          "e2e_s": 208.02908945083618,
+          "e2e_basis": "shared_setup",
+          "read_s": 33.947426080703735,
+          "write_plus_read_s": 185.20659232139587
+        },
+        "whole-zigzag": {
+          "e2e_s": 216.15066123008728,
+          "e2e_basis": "shared_setup",
+          "read_s": 42.068997859954834,
+          "write_plus_read_s": 193.32816410064697
+        }
+      }
+    },
+    "mix-cp32-k4": {
+      "source": "variable-results.json",
+      "cp": 32,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 151.1326310634613,
+      "first_read_offset_s": 171.82895922660828,
+      "first_mode": "routed",
+      "modes": {
+        "routed": {
+          "e2e_s": 204.22986698150635,
+          "e2e_basis": "wall",
+          "read_s": 32.40090775489807,
+          "write_plus_read_s": 183.53353881835938
+        },
+        "zigzag": {
+          "e2e_s": 204.4900996685028,
+          "e2e_basis": "shared_setup",
+          "read_s": 32.66114044189453,
+          "write_plus_read_s": 183.79377150535583
+        },
+        "whole": {
+          "e2e_s": 206.0548403263092,
+          "e2e_basis": "shared_setup",
+          "read_s": 34.22588109970093,
+          "write_plus_read_s": 185.35851216316223
+        }
+      }
+    },
+    "mix-cp32-k8": {
+      "source": "variable-results.json",
+      "cp": 32,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 151.24770092964172,
+      "first_read_offset_s": 171.32247376441956,
+      "first_mode": "routed",
+      "modes": {
+        "routed": {
+          "e2e_s": 204.4140739440918,
+          "e2e_basis": "wall",
+          "read_s": 33.09160017967224,
+          "write_plus_read_s": 184.33930110931396
+        },
+        "zigzag": {
+          "e2e_s": 205.3035180568695,
+          "e2e_basis": "shared_setup",
+          "read_s": 33.98104429244995,
+          "write_plus_read_s": 185.22874522209167
+        },
+        "whole": {
+          "e2e_s": 204.2143681049347,
+          "e2e_basis": "shared_setup",
+          "read_s": 32.89189434051514,
+          "write_plus_read_s": 184.13959527015686
+        }
+      }
+    },
+    "mix-cp32-k16": {
+      "source": "variable-results.json",
+      "cp": 32,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 151.3161280155182,
+      "first_read_offset_s": 172.00888800621033,
+      "first_mode": "routed",
+      "modes": {
+        "routed": {
+          "e2e_s": 205.54250288009644,
+          "e2e_basis": "wall",
+          "read_s": 33.53361487388611,
+          "write_plus_read_s": 184.8497428894043
+        },
+        "zigzag": {
+          "e2e_s": 206.34124851226807,
+          "e2e_basis": "shared_setup",
+          "read_s": 34.33236050605774,
+          "write_plus_read_s": 185.64848852157593
+        },
+        "whole": {
+          "e2e_s": 205.5953724384308,
+          "e2e_basis": "shared_setup",
+          "read_s": 33.58648443222046,
+          "write_plus_read_s": 184.90261244773865
+        }
+      }
+    },
+    "zstd-cp32-k2": {
+      "source": "zstd-results.json",
+      "cp": 32,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 152.4946837425232,
+      "first_read_offset_s": 172.49802470207214,
+      "first_mode": "direct",
+      "modes": {
+        "routed": {
+          "e2e_s": 197.67854475975037,
+          "e2e_basis": "shared_setup",
+          "read_s": 25.180520057678223,
+          "write_plus_read_s": 177.67520380020142
+        },
+        "zigzag": {
+          "e2e_s": 199.63689637184143,
+          "e2e_basis": "shared_setup",
+          "read_s": 27.138871669769287,
+          "write_plus_read_s": 179.63355541229248
+        },
+        "direct": {
+          "e2e_s": 226.96758127212524,
+          "e2e_basis": "wall",
+          "read_s": 54.4695565700531,
+          "write_plus_read_s": 206.9642403125763
+        }
+      }
+    },
+    "zstd-cp32-k3": {
+      "source": "zstd-results.json",
+      "cp": 32,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 152.87513065338135,
+      "first_read_offset_s": 172.45781087875366,
+      "first_mode": "routed",
+      "modes": {
+        "routed": {
+          "e2e_s": 197.37012577056885,
+          "e2e_basis": "wall",
+          "read_s": 24.912314891815186,
+          "write_plus_read_s": 177.78744554519653
+        },
+        "zigzag": {
+          "e2e_s": 200.45469045639038,
+          "e2e_basis": "shared_setup",
+          "read_s": 27.99687957763672,
+          "write_plus_read_s": 180.87201023101807
+        }
+      }
+    },
+    "zstd-cp32-k4": {
+      "source": "zstd-results.json",
+      "cp": 32,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 152.9493670463562,
+      "first_read_offset_s": 173.60036277770996,
+      "first_mode": "routed",
+      "modes": {
+        "routed": {
+          "e2e_s": 198.282644033432,
+          "e2e_basis": "wall",
+          "read_s": 24.682281255722046,
+          "write_plus_read_s": 177.63164830207825
+        },
+        "zigzag": {
+          "e2e_s": 199.2209620475769,
+          "e2e_basis": "shared_setup",
+          "read_s": 25.620599269866943,
+          "write_plus_read_s": 178.56996631622314
+        }
+      }
+    },
+    "zstd-cp32-k8": {
+      "source": "zstd-results.json",
+      "cp": 32,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 152.6516237258911,
+      "first_read_offset_s": 173.22883486747742,
+      "first_mode": "routed",
+      "modes": {
+        "routed": {
+          "e2e_s": 198.03867983818054,
+          "e2e_basis": "wall",
+          "read_s": 24.809844970703125,
+          "write_plus_read_s": 177.46146869659424
+        },
+        "zigzag": {
+          "e2e_s": 200.23850464820862,
+          "e2e_basis": "shared_setup",
+          "read_s": 27.0096697807312,
+          "write_plus_read_s": 179.66129350662231
+        }
+      }
+    },
+    "zstd-cp32-k16": {
+      "source": "zstd-results.json",
+      "cp": 32,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 153.14644742012024,
+      "first_read_offset_s": 174.2183072566986,
+      "first_mode": "routed",
+      "modes": {
+        "routed": {
+          "e2e_s": 201.1881787776947,
+          "e2e_basis": "wall",
+          "read_s": 26.969871520996094,
+          "write_plus_read_s": 180.11631894111633
+        },
+        "zigzag": {
+          "e2e_s": 206.3124499320984,
+          "e2e_basis": "shared_setup",
+          "read_s": 32.09414267539978,
+          "write_plus_read_s": 185.24059009552002
+        }
+      }
+    },
+    "zstd-cp4-k2": {
+      "source": "zstd-results.json",
+      "cp": 4,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 152.40651965141296,
+      "first_read_offset_s": 165.7997601032257,
+      "first_mode": "direct",
+      "modes": {
+        "routed": {
+          "e2e_s": 204.72332552447915,
+          "e2e_basis": "shared_setup",
+          "read_s": 38.92356542125344,
+          "write_plus_read_s": 191.3300850726664
+        },
+        "zigzag": {
+          "e2e_s": 207.0363061502576,
+          "e2e_basis": "shared_setup",
+          "read_s": 41.23654604703188,
+          "write_plus_read_s": 193.64306569844484
+        },
+        "direct": {
+          "e2e_s": 218.61273455619812,
+          "e2e_basis": "wall",
+          "read_s": 52.81265650689602,
+          "write_plus_read_s": 205.21917615830898
+        }
+      }
+    },
+    "zstd-cp4-k3": {
+      "source": "zstd-results.json",
+      "cp": 4,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 152.57717204093933,
+      "first_read_offset_s": 168.26516604423523,
+      "first_mode": "routed",
+      "modes": {
+        "routed": {
+          "e2e_s": 206.17242121696472,
+          "e2e_basis": "wall",
+          "read_s": 37.90694162994623,
+          "write_plus_read_s": 190.48411367088556
+        },
+        "zigzag": {
+          "e2e_s": 212.74875012040138,
+          "e2e_basis": "shared_setup",
+          "read_s": 44.48358407616615,
+          "write_plus_read_s": 197.06075611710548
+        }
+      }
+    },
+    "zstd-cp4-k4": {
+      "source": "zstd-results.json",
+      "cp": 4,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 152.61471557617188,
+      "first_read_offset_s": 165.9580066204071,
+      "first_mode": "routed",
+      "modes": {
+        "routed": {
+          "e2e_s": 206.31183624267578,
+          "e2e_basis": "wall",
+          "read_s": 40.35356666892767,
+          "write_plus_read_s": 192.96828224509954
+        },
+        "zigzag": {
+          "e2e_s": 206.62564159929752,
+          "e2e_basis": "shared_setup",
+          "read_s": 40.66763497889042,
+          "write_plus_read_s": 193.2823505550623
+        }
+      }
+    },
+    "zstd-cp4-k8": {
+      "source": "zstd-results.json",
+      "cp": 4,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 152.71381998062134,
+      "first_read_offset_s": 167.04397416114807,
+      "first_mode": "routed",
+      "modes": {
+        "routed": {
+          "e2e_s": 206.24815130233765,
+          "e2e_basis": "wall",
+          "read_s": 39.203896410763264,
+          "write_plus_read_s": 191.9177163913846
+        },
+        "zigzag": {
+          "e2e_s": 209.2592818029225,
+          "e2e_basis": "shared_setup",
+          "read_s": 42.215307641774416,
+          "write_plus_read_s": 194.92912762239575
+        }
+      }
+    },
+    "zstd-cp4-k16": {
+      "source": "zstd-results.json",
+      "cp": 4,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 152.85392808914185,
+      "first_read_offset_s": 168.6185643672943,
+      "first_mode": "routed",
+      "modes": {
+        "routed": {
+          "e2e_s": 206.23218250274658,
+          "e2e_basis": "wall",
+          "read_s": 37.613334104418755,
+          "write_plus_read_s": 190.4672621935606
+        },
+        "zigzag": {
+          "e2e_s": 207.87568962574005,
+          "e2e_basis": "shared_setup",
+          "read_s": 39.25712525844574,
+          "write_plus_read_s": 192.11105334758759
+        }
+      }
+    },
+    "uncut-cp4-raw": {
+      "source": "uncut-results.json",
+      "cp": 4,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 151.2255983352661,
+      "first_read_offset_s": 165.0019986629486,
+      "first_mode": "routed",
+      "modes": {
+        "routed": {
+          "e2e_s": 195.50807189941406,
+          "e2e_basis": "wall",
+          "read_s": 30.50581768155098,
+          "write_plus_read_s": 181.7314160168171
+        },
+        "zigzag": {
+          "e2e_s": 196.70297341421247,
+          "e2e_basis": "shared_setup",
+          "read_s": 31.700974751263857,
+          "write_plus_read_s": 182.92657308652997
+        },
+        "whole": {
+          "e2e_s": 220.22782792523503,
+          "e2e_basis": "shared_setup",
+          "read_s": 55.225829262286425,
+          "write_plus_read_s": 206.45142759755254
+        }
+      }
+    },
+    "uncut-cp4-zstd": {
+      "source": "uncut-results.json",
+      "cp": 4,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 152.314683675766,
+      "first_read_offset_s": 166.0162148475647,
+      "first_mode": "routed",
+      "modes": {
+        "routed": {
+          "e2e_s": 228.2243311405182,
+          "e2e_basis": "wall",
+          "read_s": 62.20781625062227,
+          "write_plus_read_s": 214.52249992638826
+        },
+        "zigzag": {
+          "e2e_s": 262.944837667048,
+          "e2e_basis": "shared_setup",
+          "read_s": 96.92862281948328,
+          "write_plus_read_s": 249.24330649524927
+        }
+      }
+    },
+    "uncut-cp32-raw": {
+      "source": "uncut-results.json",
+      "cp": 32,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 151.24814820289612,
+      "first_read_offset_s": 171.61692118644714,
+      "first_mode": "routed",
+      "modes": {
+        "routed": {
+          "e2e_s": 197.94574975967407,
+          "e2e_basis": "wall",
+          "read_s": 26.32882857322693,
+          "write_plus_read_s": 177.57697677612305
+        },
+        "zigzag": {
+          "e2e_s": 198.74997091293335,
+          "e2e_basis": "shared_setup",
+          "read_s": 27.133049726486206,
+          "write_plus_read_s": 178.38119792938232
+        },
+        "whole": {
+          "e2e_s": 373.14770555496216,
+          "e2e_basis": "shared_setup",
+          "read_s": 201.53078436851501,
+          "write_plus_read_s": 352.77893257141113
+        }
+      }
+    },
+    "uncut-cp32-zstd": {
+      "source": "uncut-results.json",
+      "cp": 32,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 152.02425146102905,
+      "first_read_offset_s": 170.0856306552887,
+      "first_mode": "routed",
+      "modes": {
+        "routed": {
+          "e2e_s": 247.52178072929382,
+          "e2e_basis": "wall",
+          "read_s": 77.43615007400513,
+          "write_plus_read_s": 229.46040153503418
+        },
+        "zigzag": {
+          "e2e_s": 384.7158272266388,
+          "e2e_basis": "shared_setup",
+          "read_s": 214.6301965713501,
+          "write_plus_read_s": 366.65444803237915
+        }
+      }
+    },
+    "q35-tuned": {
+      "source": "cpu-results.json",
+      "cp": 4,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 155.40029120445251,
+      "first_read_offset_s": 156.3928050994873,
+      "first_mode": "routed",
+      "modes": {
+        "routed": {
+          "e2e_s": 307.4241337776184,
+          "e2e_basis": "wall",
+          "read_s": 151.03057838231325,
+          "write_plus_read_s": 306.43086958676577
+        },
+        "direct": {
+          "e2e_s": 371.0674939826131,
+          "e2e_basis": "shared_setup",
+          "read_s": 214.67468888312578,
+          "write_plus_read_s": 370.0749800875783
+        },
+        "placed-full": {
+          "e2e_s": 564.8168651014566,
+          "e2e_basis": "shared_setup",
+          "read_s": 408.42406000196934,
+          "write_plus_read_s": 563.8243512064219
+        },
+        "root": {
+          "e2e_s": 387.5830192118883,
+          "e2e_basis": "shared_setup",
+          "read_s": 231.190214112401,
+          "write_plus_read_s": 386.5905053168535
+        }
+      }
+    },
+    "q35-pipeline": {
+      "source": "cpu-results.json",
+      "cp": 4,
+      "samples": 24,
+      "window_s": 10.0,
+      "last_commit_s": 9.690312147140503,
+      "first_read_offset_s": -0.9886171817779541,
+      "first_mode": "routed",
+      "modes": {
+        "routed": {
+          "e2e_s": 11.158775568008423,
+          "e2e_basis": "wall",
+          "read_s": 12.146559979766607
+        }
+      }
+    },
+    "q35-ranks": {
+      "source": "cpu-results.json",
+      "cp": 4,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 152.5145308971405,
+      "first_read_offset_s": 163.80599236488342,
+      "first_mode": "direct",
+      "modes": {
+        "direct": {
+          "e2e_s": 377.1750326156616,
+          "e2e_basis": "wall",
+          "read_s": 213.3685214407742,
+          "write_plus_read_s": 365.8830523379147
+        },
+        "routed": {
+          "e2e_s": 209.10784535109997,
+          "e2e_basis": "shared_setup",
+          "read_s": 45.301852986216545,
+          "write_plus_read_s": 197.81638388335705
+        },
+        "placed-full": {
+          "e2e_s": 324.6112645454705,
+          "e2e_basis": "shared_setup",
+          "read_s": 160.80527218058705,
+          "write_plus_read_s": 313.31980307772756
+        },
+        "zigzag": {
+          "e2e_s": 208.77763591706753,
+          "e2e_basis": "shared_setup",
+          "read_s": 44.971643552184105,
+          "write_plus_read_s": 197.4861744493246
+        },
+        "root": {
+          "e2e_s": 389.3659161143005,
+          "e2e_basis": "shared_setup",
+          "read_s": 225.55992374941707,
+          "write_plus_read_s": 378.07445464655757
+        }
+      }
+    },
+    "q32-ranks": {
+      "source": "cpu-results.json",
+      "cp": 32,
+      "samples": 512,
+      "window_s": 150.0,
+      "last_commit_s": 482.43613171577454,
+      "first_read_offset_s": 506.0561616420746,
+      "first_mode": "direct",
+      "modes": {
+        "direct": {
+          "e2e_s": 719.6187806129456,
+          "e2e_basis": "wall",
+          "read_s": 213.56261897087097,
+          "write_plus_read_s": 695.9987506866455
+        },
+        "routed": {
+          "e2e_s": 557.8379507064819,
+          "e2e_basis": "shared_setup",
+          "read_s": 51.78178906440735,
+          "write_plus_read_s": 534.2179207801819
+        },
+        "zigzag": {
+          "e2e_s": 558.9416303634644,
+          "e2e_basis": "shared_setup",
+          "read_s": 52.88546872138977,
+          "write_plus_read_s": 535.3216004371643
+        },
+        "placed-full": {
+          "e2e_s": 1747.5934205055237,
+          "e2e_basis": "shared_setup",
+          "read_s": 1241.537258863449,
+          "write_plus_read_s": 1723.9733905792236
+        }
+      }
+    }
+  },
+  "master": [
+    {
+      "source": "master/cpu-results.json",
+      "run": "0",
+      "e2e_s": 88.11698241904378,
+      "e2e_basis": "phase_sum",
+      "publish_s": 52.44338524341583,
+      "consume_s": 35.67359717562795
+    },
+    {
+      "source": "master/cpu-results.json",
+      "run": "1",
+      "e2e_s": 158.46905294060707,
+      "e2e_basis": "phase_sum",
+      "publish_s": 109.7553019374609,
+      "consume_s": 48.71375100314617
+    },
+    {
+      "source": "zstd-worker-results.json",
+      "run": "serial",
+      "e2e_s": 300.2622334882617,
+      "e2e_basis": "phase_sum",
+      "publish_s": 117.49442099407315,
+      "consume_s": 182.76781249418855
+    },
+    {
+      "source": "zstd-worker-results.json",
+      "run": "parallel",
+      "e2e_s": 263.9089856520295,
+      "e2e_basis": "phase_sum",
+      "publish_s": 89.85585102438927,
+      "consume_s": 174.05313462764025
+    }
+  ],
+  "top_p": "topp-results.json",
+  "weight_tcp_median_s": {
+    "direct": 7.987420294433832,
+    "binomial": 4.132452040910721,
+    "tree": 4.244681380689144,
+    "broadcast": 4.059016328305006
+  }
+}

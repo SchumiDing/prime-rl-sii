@@ -18,6 +18,7 @@ import numpy as np
 from .layout import Layout, packed_ranges, zigzag
 from .placement import Client
 from .routing import Link, Router
+from .support import label_ranges, pack_support, read_support
 from .transport import Pool, Publisher, Region, blocks, relay, select
 
 
@@ -118,9 +119,11 @@ class Writer:
         self.cp, self.target = cfg["cp"], cfg["target"]
         self.stages = cfg.get("stages")
         self.codec = cfg.get("compression", "none")
-        if self.codec not in ("none", "zstd"):
+        self.support_codec = cfg.get("support_compression", self.codec)
+        codecs = {self.codec, self.support_codec}
+        if codecs - {"none", "zstd"}:
             raise ValueError("unknown R3 compression")
-        self.compressor = FrameCompressor(cfg.get("zstd_workers", 1)) if self.codec == "zstd" else None
+        self.compressor = FrameCompressor(cfg.get("zstd_workers", 1)) if "zstd" in codecs else None
         self.compression_cpu = 0.0
         self._stats_lock = threading.Lock()
         self.chunks_per_cp = cfg.get("chunks_per_cp", 2)
@@ -134,8 +137,16 @@ class Writer:
             secret(cfg),
         )
 
-    def put(self, body):
-        routes = body.routed_experts
+    def _publish(self, data, ranges, codec):
+        if codec == "zstd":
+            data, ranges, cpu = self.compressor.encode(data, ranges)
+            with self._stats_lock:
+                self.compression_cpu += cpu
+        key, leases, original, placed = self.publisher.publish(data, ranges)
+        meta = dict(source=list(map(asdict, original)), placed=list(map(asdict, placed)), compression=codec)
+        return (key, leases), meta
+
+    def _put_routes(self, routes):
         n, layers, k = routes.shape
         stages = self.stages or [list(range(layers))]
         layout = Layout(n, layers, k, routes.dtype, self.cp, stages, self.chunks_per_cp)
@@ -143,18 +154,27 @@ class Writer:
         data = array.view(np.uint8) if stages == [list(range(layers))] else layout.pack(array)
         targets = self.target if isinstance(self.target, list) else [self.target] * len(stages)
         ranges = blocks(layout, targets)
-        if self.compressor is not None:
-            data, ranges, cpu = self.compressor.encode(data, ranges)
-            with self._stats_lock:
-                self.compression_cpu += cpu
-        key, leases, original, placed = self.publisher.publish(data, ranges)
-        manifest = dict(layout=asdict(layout), source=list(map(asdict, original)), placed=list(map(asdict, placed)))
-        if self.codec == "zstd":
-            manifest["compression"] = self.codec
-        pins = {"routed_experts": (key, leases)}
+        pin, meta = self._publish(data, ranges, self.codec)
+        return pin, dict(layout=asdict(layout), **meta)
+
+    def put(self, body):
+        pins, manifest = {}, {}
+        routes = body.routed_experts
+        if routes is not None:
+            pins["routed_experts"], manifest = self._put_routes(routes)
         manifest["fields"] = {}
         try:
+            if (support := getattr(body, "sampler_support", None)) is not None:
+                target = self.target[-1] if isinstance(self.target, list) else self.target
+                dst = self.fields.get("sampler_support", target)
+                data, ranges, meta = pack_support(support, self.cp, self.chunks_per_cp, dst)
+                if routes is not None and routes.shape[0] != meta["tokens"]:
+                    raise ValueError("sampler and routing rows differ")
+                pins["sampler_support"], locations = self._publish(data, ranges, self.support_codec)
+                manifest["support"] = dict(**meta, **locations)
             for name, dst in self.fields.items():
+                if name == "sampler_support":
+                    continue
                 value = getattr(body, name)
                 if value is None:
                     continue
@@ -178,8 +198,16 @@ class Writer:
 
         pins, manifest = entry
         fields = {name: self.publisher.pool.live[pins[name][0]] for name in manifest["fields"]}
-        routes = RoutedExperts(*self._routes(pins["routed_experts"][0], manifest))
-        return msgspec.structs.replace(restore_fields(body, fields), routed_experts=routes)
+        body = restore_fields(body, fields)
+        if "support" in manifest:
+            n = manifest["support"]["tokens"]
+            raw = self.publisher.pool.live[pins["sampler_support"][0]]
+            support = read_support([n], 0, [manifest], [(0, n)], lambda *_: raw, decode_frame)
+            body = msgspec.structs.replace(body, sampler_support=support)
+        if "routed_experts" in pins:
+            routes = RoutedExperts(*self._routes(pins["routed_experts"][0], manifest))
+            body = msgspec.structs.replace(body, routed_experts=routes)
+        return body
 
     def _routes(self, key, manifest):
         layout = Layout(**manifest["layout"])
@@ -209,6 +237,8 @@ class Writer:
 
 def detach(body, manifest):
     fields = {name: b"" if name == "logprobs" else None for name in manifest["fields"]}
+    if "support" in manifest:
+        fields["sampler_support"] = None
     return msgspec.structs.replace(body, routed_experts=None, **fields)
 
 
@@ -225,7 +255,18 @@ def restore_fields(body, fields):
 class Reader:
     """Each CP/PP consumer independently issues only the READs for its own tensor."""
 
-    def __init__(self, pool, cp_rank, cp_size, pp_rank=0, pp_size=1, order="packed", placement="placed", inflight=2):
+    def __init__(
+        self,
+        pool,
+        cp_rank,
+        cp_size,
+        pp_rank=0,
+        pp_size=1,
+        order="packed",
+        placement="placed",
+        inflight=2,
+        full_support=False,
+    ):
         if order not in ("packed", "zigzag") or placement not in ("source", "placed"):
             raise ValueError("unknown R3 order or placement")
         if not 0 <= pp_rank < pp_size or not 0 <= cp_rank < cp_size:
@@ -234,6 +275,7 @@ class Reader:
         self.pp, self.pp_size, self.order, self.placement = pp_rank, pp_size, order, placement
         if inflight < 1:
             raise ValueError("inflight must be positive")
+        self.full_support = full_support
         self.inflight = inflight
         self.decode_cpu = 0.0
         self._lock = threading.Lock()
@@ -246,6 +288,10 @@ class Reader:
         rows = []
         for batch in batches:
             routes = batch.routed_experts
+            if routes is None and (batch.sampler_support is not None or not batch.loss_mask.any()):
+                entries = len(batch.sampler_support.ids) // 4 if batch.sampler_support is not None else 0
+                rows.append(dict(r3_bytes=0, support_entries=entries))
+                continue
             if routes is None or routes.shape[0] * self.cp != sum(batch.seq_lens):
                 raise ValueError("missing or unsharded R3 in trainer receipt")
             rows.append(
@@ -271,6 +317,17 @@ class Reader:
             name: self.pool.read([Region(**part) for part in parts]) for name, parts in manifest["fields"].items()
         }
         return restore_fields(body, fields)
+
+    def packed_support(self, lengths, padding, manifests):
+        def fetch(placed, sources):
+            if self.placement == "source":
+                return self.pool.read(sources)
+            if self.pool.master is not None:
+                return self.pool.read(placed, sources)
+            return self.pool.read(placed)
+
+        intervals = label_ranges(lengths, padding, self.cp, self.rank, self.order, self.full_support)
+        return read_support(lengths, padding, manifests, intervals, fetch, decode_frame)
 
     def packed(self, lengths, padding, manifests):
         layouts = [Layout(**m["layout"]) for m in manifests]

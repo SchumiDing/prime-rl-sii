@@ -332,11 +332,20 @@ class DataLoader:
         cp_size: int = 1,
         pp_rank: int = 0,
         pp_size: int = 1,
+        full_support: bool = False,
     ):
         self.reader = None
         if os.getenv("PRL_R3_CONFIG") and not config.retain:
             cfg = r3_config()
-            self.reader = Reader(new_pool(cfg), cp_rank, cp_size, pp_rank, pp_size, inflight=cfg.get("inflight", 2))
+            self.reader = Reader(
+                new_pool(cfg),
+                cp_rank,
+                cp_size,
+                pp_rank,
+                pp_size,
+                inflight=cfg.get("inflight", 2),
+                full_support=full_support,
+            )
         self.world = get_world()
         self.seq_len = seq_len
         self.pad_to_multiple_of = pad_to_multiple_of

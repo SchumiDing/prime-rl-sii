@@ -214,3 +214,47 @@ def test_shared_site_budget_and_read_rollback():
     control.dispatch("release", "trainer", epoch, ticket=weights)
     control.dispatch("release", "writer", epoch, ticket=ticket)
     assert not any(control.occupied.values())
+
+
+def test_master_top_p_candidates_and_r3_rollback(master, monkeypatch):
+    pytest.importorskip("mooncake.engine")
+    from prime_rl.transports.batch.types import RoutedExperts, SamplerSupport
+    from prime_rl.transports.r3p2p.runtime import Reader, Writer, new_pool
+    from prime_rl.transports.r3p2p.transport import relay
+
+    cfg, key = master
+    monkeypatch.setenv("PRL_NODE_IP", IP)
+    staging = new_pool(dict(cfg, site="fast", capacity_mib=1), staging=True)
+    server = relay(tuple(cfg["peers"]["fast"]), staging, key)
+    writer = Writer(dict(cfg, site="slow", capacity_mib=4, cp=4, target="train", compression="zstd", zstd_workers=2))
+    trainer = new_pool(dict(cfg, site="train", capacity_mib=4))
+    try:
+        n = 4096
+        support = SamplerSupport(
+            np.arange(n * 2, dtype=np.int32).tobytes(), np.full(n, 2, np.int32).tobytes(), bytes([1]) * n
+        )
+        wrong = RoutedExperts(bytes(n - 1), [n - 1, 1, 1], "uint8")
+        with pytest.raises(ValueError, match="rows differ"):
+            writer.put(SimpleNamespace(routed_experts=wrong, sampler_support=support))
+        assert writer.publisher.pool.used == staging.used == 0
+        pins, manifest = writer.put(SimpleNamespace(routed_experts=None, sampler_support=support))
+        assert {r["site"] for r in manifest["support"]["placed"]} == {"fast"}
+        assert staging.used == writer.publisher.pool.used > 0
+
+        def consume(rank):
+            shard = Reader(trainer, rank, 4, order="zigzag").packed_support([n], 0, [manifest])
+            rows = np.arange(n).reshape(8, -1)[[rank, 7 - rank]].ravel() + 1
+            rows = rows[rows < n]
+            np.testing.assert_array_equal(np.flatnonzero(np.frombuffer(shard.replayed, np.bool_)), rows)
+            expected = np.arange(n * 2).reshape(n, 2)[rows].ravel()
+            np.testing.assert_array_equal(np.frombuffer(shard.ids, np.int32), expected)
+
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(consume, range(4)))
+        assert sum(trainer.bytes.values()) == writer.publisher.pool.used
+        writer.release(pins)
+        assert writer.publisher.pool.used == staging.used == trainer.used == 0
+        assert staging.master.call("stats")["active"] == 0
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -379,6 +379,8 @@ def train(config: TrainerConfig):
             cp_size=parallel_dims.cp,
             pp_rank=parallel_dims.world_mesh["pp"].get_local_rank() if parallel_dims.pp_enabled else 0,
             pp_size=parallel_dims.pp,
+            # Score centering validates and gathers the entire ragged distribution.
+            full_support=config.loss.type == "icepop" and config.loss.score_centering,
         )
     logger.debug(f"Initialized data loader in {format_time(time.perf_counter() - t0)}")
 
