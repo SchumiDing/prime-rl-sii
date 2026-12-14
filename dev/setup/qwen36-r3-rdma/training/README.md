@@ -123,3 +123,32 @@ BENCH_COUNTER_HCA=mlx5_0 python3 counters.py "$NODE" 26
 ```
 
 The helper uses read-only ethtool requests. The wrapper measures the entire local benchmark process including warmup and all arms. These interface counts may include other traffic. They can confirm a class carried bytes but cannot separate individual communicators or measure switch scheduling. The summarizer records available byte deltas by priority and node, without interface names. An empty mapping means no nonzero priority byte deltas were available.
+
+### Dedicated Mooncake adapter with seven training adapters
+
+The split applies to host network ports. Both trainer hosts keep eight GPUs active. To use it in the trainer's role-local `PRL_R3_CONFIG`, merge the following keys into `qos` and set the same `trace_devices` value on the publisher. Match the exact HCA names and ports to the nodes in your allocation.
+
+```json
+{
+  "qos": {
+    "training_hca": "=mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_3:1,mlx5_4:1,mlx5_5:1,mlx5_6:1",
+    "trace_devices": "mlx5_7"
+  }
+}
+```
+
+For the three-host harness, start with the [reproduction recipe](#reproduce), use a separate run number per layout and include `rails.py` in the copied modules. The harness converts the list of names below to the role-local selector using port 1 and passes it through the same QoS setup as the trainer. `devices` is ordered by node index. Keep all three entries fixed across layouts.
+
+```json
+{
+  "ng": 8, "rail_test": true,
+  "training_hcas": ["mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3", "mlx5_4", "mlx5_5", "mlx5_6"],
+  "devices": ["mlx5_7", "mlx5_7", "mlx5_7"],
+  "tc": 186, "training_fifo_tc": 186, "trace_tc": 0,
+  "steps": 26, "repeats": 8, "quota": 286
+}
+```
+
+Add mlx5_7 to the training list for the eight-port shared baseline. Replace mlx5_6 with mlx5_7 for a seven-port control that still shares a port. Use the same port selection with replay enabled and the same documents and model seed. A new process group is created for each launch. The stress test uses one normal-stream group for solo, continuous and fixed reads. It reverses the trial order on alternating repetitions.
+
+To check isolation, inspect both trainers' `solo_probe` TX and `rdma_probe` RX byte counts in the summary. These warmup intervals measure training alone and reads alone respectively. Probe synchronization generates a small amount of additional traffic. `traffic_by_node` covers the whole case including warmup. Counters include unrelated traffic on the host and can differ from application payload sizes. Missing ports do not establish isolation.

@@ -9,6 +9,7 @@ from multiprocessing import get_context
 from pathlib import Path
 
 import numpy as np
+from rails import delta, selector, snapshot
 
 from prime_rl.transports.batch.types import RoutedExperts
 from prime_rl.transports.r3p2p.layout import Layout
@@ -203,6 +204,8 @@ def trainer(rank):
     groups = [(False, 0), (True, 0)]
     if OPT.get("protocol") != "tcp":
         groups.extend([(False, tc), (True, tc)])
+    if OPT.get("rail_test"):
+        groups = [(False, tc)]
     for high, tag in groups:
         opts = dist.ProcessGroupNCCL.Options(is_high_priority_stream=high)
         opts.config.traffic_class = tag
@@ -227,6 +230,8 @@ def trainer(rank):
 
     def measure(mode, rep, quota=0, rate=0):
         key = (mode in ("high", "both"), tc if mode in ("tc", "both") else 0)
+        if OPT.get("rail_test"):
+            key = (False, tc)
         net = nets[(True, tc) if mode in limits else key]
         moving = mode != "solo"
         if moving:
@@ -285,11 +290,29 @@ def trainer(rank):
             save("results", results)
         return row
 
-    only = measure("rdma", -1)
-    solo = measure("solo", -1)
+    def probe(mode):
+        if not OPT.get("rail_test"):
+            return measure(mode, -1)
+        sync()
+        before = snapshot() if local == 0 else None
+        row = measure(mode, -1)
+        if local == 0:
+            save(f"probe-{mode}-{NODE}", delta(before, snapshot()))
+        sync()
+        return row
+
+    only = probe("rdma")
+    solo = probe("solo")
     quota = max(1, round(only["gbps"] * 1e9 * solo["train_s"] * 0.85 / (B * W)))
     quota = OPT.get("quota", quota)
     for i in range(OPT.get("repeats", 3)):
+        if OPT.get("rail_test"):
+            arms = [("solo", 0), ("tc", 0), ("tc", quota)]
+            if i % 2:
+                arms.reverse()
+            for mode, count in arms:
+                measure(mode, i, count)
+            continue
         modes = ["solo", "default", "high", "tc", "both", "paced"]
         if OPT.get("protocol") == "tcp":
             modes = ["solo", "default", "high", "paced"]
@@ -335,11 +358,13 @@ def launch():
     settings = {"trace_tc": OPT.get("trace_tc", 0)}
     if "training_fifo_tc" in OPT:
         settings["training_fifo_tc"] = OPT["training_fifo_tc"]
+    settings["trace_devices"] = hca
+    if "training_hcas" in OPT and "training_hca" in OPT:
+        raise ValueError("Choose one training HCA selector")
+    settings["training_hca"] = selector(OPT.get("training_hcas", [OPT.get("training_hca", hca)]))
     configure({"qos": settings}, training=True)
     configure({"qos": settings})
     os.environ.update(
-        PRL_MOONCAKE_RDMA_DEVICES=hca,
-        NCCL_IB_HCA="=" + OPT.get("training_hca", hca) + ":1",
         NCCL_NET="IB",
         NCCL_IB_GID_INDEX="3",
         MC_GID_INDEX="3",
@@ -400,8 +425,12 @@ if __name__ == "__main__":
         wait(f"arrived-{node}", deadline - NOW())
 
     def execute():
+        if OPT.get("rail_test"):
+            before = snapshot()
         with master():
             launch()
+        if OPT.get("rail_test"):
+            save(f"traffic-{NODE}", delta(before, snapshot()))
 
     if OPT.get("broadcast"):
         from weights import run

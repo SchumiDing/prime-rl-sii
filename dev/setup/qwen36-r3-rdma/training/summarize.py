@@ -7,6 +7,8 @@ from collections import defaultdict
 from pathlib import Path
 from statistics import median
 
+from rails import selector
+
 
 def read(path):
     return json.loads(path.read_text())
@@ -29,6 +31,15 @@ def summary(root, run):
     folder = root / f"batch-{run}"
     params.pop("hosts", None)
     report = dict(params=params)
+    if params.get("rail_test"):
+        report["traffic_by_node"] = [read(folder / f"traffic-{i}.json") for i in range(3)]
+        for node in range(3):
+            env = read(folder / f"qos-{node}.json")
+            assert env["NCCL_IB_HCA"] == selector(params["training_hcas"])
+            assert env["PRL_MOONCAKE_RDMA_DEVICES"] == params["devices"][node]
+        if not params.get("replay"):
+            for name in ("solo", "rdma"):
+                report[f"{name}_probe"] = [read(folder / f"probe-{name}-{i}.json") for i in range(2)]
     if "training_fifo_tc" in params or "trace_tc" in params:
         for node in range(3):
             env = read(folder / f"qos-{node}.json")
@@ -79,7 +90,10 @@ def summary(root, run):
             rows[("fixed/" if fixed else "continuous/") + row["mode"]].append(row)
         count = 4 if params.get("protocol") == "tcp" else 6
         extra = len(params.get("fixed_pacing_pct", [])) if count == 6 else 0
-        assert len(rows) == count + (count - 1 + extra if params.get("fixed", True) else 0)
+        if params.get("rail_test"):
+            assert set(rows) == {"continuous/solo", "continuous/tc", "fixed/tc"}
+        else:
+            assert len(rows) == count + (count - 1 + extra if params.get("fixed", True) else 0)
     if params.get("broadcast"):
         checksums = [read(folder / f"verified-{i}.json") for i in range(3)]
         assert checksums[0] == checksums[1] == checksums[2]
