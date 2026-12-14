@@ -5,6 +5,7 @@ from contextlib import nullcontext
 from functools import partial
 import time
 import asyncio
+import os
 from datetime import timedelta
 from typing import NamedTuple
 
@@ -194,6 +195,13 @@ def train(config: TrainerConfig):
                 checkpoint_step = resolve_latest_ckpt_step(ckpt_dir, orchestrator_ckpt_dir)
 
     # Set precision
+    if os.getenv("PRL_R3_CONFIG"):
+        from prime_rl.transports.r3p2p.qos import configure
+        from prime_rl.transports.r3p2p.runtime import config as pool_config
+
+        if settings := configure(pool_config(), training=True):
+            logger.info(f"Training communication QoS {settings}")
+
     setup_moe_comm_env(config.model)
     setup_torch_distributed(
         timeout=timedelta(seconds=config.dist_timeout_seconds),

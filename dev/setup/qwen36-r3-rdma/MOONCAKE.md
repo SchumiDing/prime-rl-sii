@@ -1,5 +1,7 @@
 # Mooncake R3 over P2P
 
+See [three-host H200 measurements and reproduction](training/README.md) for the FSDP replay and weight broadcast tests.
+
 [CPU measurement receipts](cpu-results.json) include per-mode timings, R3 byte counts, receive-interface counters and write latencies. The `processes` and `cp32` sections use independent rank processes. The `threaded` section shares one interpreter. The `overlap` section measures concurrent publication and consumption.
 
 ## Where placement happens
@@ -515,3 +517,22 @@ The [four-host receipts](weight-tcp-results.json) use Mooncake 0.3.10.post2 with
 | Scheduled trees per chunk | 4.059, 4.215, 3.990 | 4.059 |
 
 Timing spans publication through acknowledgment, including version readiness, hashing, local file I/O and application-level link delay on top of real TCP. The scheduled median is 1.97× faster than direct and 1.018× faster than binomial. The latter timings overlap. Three updates do not establish a reliable win over the fixed tree. These timings cannot be compared directly to the simulator's wire-only makespans.
+
+## Training communication and stable RDMA registrations
+
+The role-local `PRL_R3_CONFIG` accepts optional fields like these. Choose device names from each host's actual topology. This example keeps the fabric's existing traffic class.
+
+```json
+{
+  "preallocate_source": true,
+  "qos": {
+    "training_hca": "=mlx5_0:1",
+    "trace_devices": "mlx5_1",
+    "training_high_priority_stream": true
+  }
+}
+```
+
+* The trainer applies `NCCL_IB_HCA` and `TORCH_NCCL_HIGH_PRIORITY` before distributed setup. High priority applies to NCCL CUDA streams. It cannot order Mooncake's CPU-initiated RDMA requests on the wire. The optional integer pairs `training_tc` / `training_sl` and `trace_tc` / `trace_sl` set `NCCL_IB_TC` / `NCCL_IB_SL` and `MC_IB_TC` / `MC_IB_SL` respectively. TC is 0–255 and SL is 0–15. Check the site's QoS mapping before overriding these. Settings are process-wide, inherited defaults stay in effect for omitted fields. Set them before creating the first communicator or transfer engine. See [PyTorch NCCL environment](https://docs.pytorch.org/docs/main/torch_nccl_environment_variables.html) and [NCCL communicator options](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/api/types.html#ncclconfig-t).
+* Configure `trace_devices` on both ends. This passes the device selector to the Mooncake RDMA binding. Check the selected HCA in its startup output, especially with older versions. TCP paths do not use this selector. A positive `qos.read_mib_s` spaces read starts within one consuming pool across worker threads. The first batch can burst and the process count multiplies the aggregate rate. Staging is exempt. A cap can increase total completion time.
+* With `preallocate_source` each publisher or relay reserves its entire `capacity_mib` once and registers the region on every configured engine and fabric. Source data is copied in. Acknowledged ranges are coalesced and reused, which keeps remote keys stable. Leave room for temporary arrays and each process's other allocations. A contiguous allocation can fail with fragmented free space. Reader scratch caching remains separate. To opt in for weights, place the same boolean under each participating `ranks` entry. Its registration size is that rank's capacity minus occupied bytes. Use `drain()` at shutdown after all outstanding releases. The default is dynamic registration.

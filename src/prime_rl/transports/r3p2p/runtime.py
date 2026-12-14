@@ -20,6 +20,7 @@ from prime_rl.transports.batch.types import MMRefs, TraceTensor
 from . import tensors
 from .layout import Layout, packed_ranges, zigzag
 from .placement import Client
+from .qos import ReadPacer, configure
 from .routing import Link, Router
 from .support import label_ranges, pack_support, read_support
 from .transport import Pool, Publisher, Region, blocks, relay, select
@@ -29,16 +30,20 @@ def config():
     return json.loads(Path(os.environ["PRL_R3_CONFIG"]).read_text())
 
 
-def new_pool(cfg, *, staging=False):
+def new_pool(cfg, *, staging=False, publishing=False):
+    configure(cfg)
+    rate = cfg.get("qos", {}).get("read_mib_s")
     ip = os.getenv("PRL_NODE_IP") or socket.gethostbyname(socket.gethostname())
     pool = Pool(
         cfg["site"],
         ip,
         cfg["capacity_mib"] << 20,
         cfg.get("protocol", "tcp"),
+        before_read=ReadPacer(rate) if rate is not None and not staging else None,
         engines=cfg.get("engines", 1),
         cache_bytes=cfg.get("cache_mib", 0) << 20,
         peer_protocols=cfg.get("peer_protocols"),
+        preallocate_source=(publishing or staging) and cfg.get("preallocate_source", False),
     )
     if cfg.get("master"):
         endpoint = cfg["peers"][pool.site] if staging else None
@@ -133,7 +138,7 @@ class Writer:
         self.fields = cfg.get("field_targets", {})
         self.default_target = self.target[-1] if isinstance(self.target, list) else self.target
         self.publisher = Publisher(
-            new_pool(cfg),
+            new_pool(cfg, publishing=True),
             None if cfg.get("master") else Router(Link(**edge) for edge in cfg["links"]),
             cfg.get("peers", {}),
             secret(cfg),

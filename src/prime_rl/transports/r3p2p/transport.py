@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import itertools
 import json
 import os
@@ -54,7 +55,8 @@ def _engine(ip, protocol):
                 topology = json.loads(engine.get_local_topology())
                 if not any(any(groups) for groups in topology.values()):
                     raise RuntimeError("Mooncake discovered no RDMA adapters")
-            if engine.initialize(ip, "P2PHANDSHAKE", protocol, "") != 0:
+            devices = os.getenv("PRL_MOONCAKE_RDMA_DEVICES", "") if protocol == "rdma" else ""
+            if engine.initialize(ip, "P2PHANDSHAKE", protocol, devices) != 0:
                 raise RuntimeError(f"Mooncake {protocol} initialization failed")
             return engine
         finally:
@@ -70,11 +72,49 @@ def endpoints(session):
     return {"tcp": session} if isinstance(session, str) else session
 
 
+class SourceSlab:
+    """Keep a stable memory registration across publications. Caller holds the pool lock."""
+
+    def __init__(self, capacity):
+        self.data = np.empty(capacity, dtype=np.uint8)
+        self.holes = [(0, capacity)]
+
+    def allocate(self, size):
+        for i, (start, end) in enumerate(self.holes):
+            if end - start >= size:
+                if end - start == size:
+                    self.holes.pop(i)
+                else:
+                    self.holes[i] = (start + size, end)
+                return self.data[start : start + size]
+        raise BufferError("no contiguous space in source slab")
+
+    def release(self, data):
+        start = data.ctypes.data - self.data.ctypes.data
+        end = start + data.nbytes
+        i = bisect.bisect_left(self.holes, (start,))
+        if i and self.holes[i - 1][1] == start:
+            i -= 1
+            start = self.holes.pop(i)[0]
+        if i < len(self.holes) and self.holes[i][0] == end:
+            end = self.holes.pop(i)[1]
+        self.holes.insert(i, (start, end))
+
+
 class Pool:
     """Keep immutable source/staging buffers registered until all consumers acknowledge."""
 
     def __init__(
-        self, site, ip, capacity, protocol="tcp", before_read=None, engines=1, cache_bytes=0, peer_protocols=None
+        self,
+        site,
+        ip,
+        capacity,
+        protocol="tcp",
+        before_read=None,
+        engines=1,
+        cache_bytes=0,
+        peer_protocols=None,
+        preallocate_source=False,
     ):
         self.master = None
         self.protocol = protocol
@@ -107,6 +147,25 @@ class Pool:
         self.live = {}
         self.used = 0
         self.bytes = defaultdict(int)
+        self.slab = None
+        if preallocate_source:
+            self.slab = SourceSlab(capacity)
+            self._slab_endpoints = [item for lane in lanes for item in endpoints(lane).items()]
+            self._register(self.slab.data, self._slab_endpoints)
+
+    def _register(self, data, devices):
+        registered = []
+        try:
+            for fabric, addr in devices:
+                if self.engines[addr].register_memory(data.ctypes.data, data.nbytes) != 0:
+                    raise RuntimeError(f"Mooncake {fabric} registration failed")
+                registered.append((fabric, addr))
+                self.registration_bytes[fabric] += data.nbytes
+        except Exception:
+            for fabric, addr in registered:
+                self.engines[addr].unregister_memory(data.ctypes.data)
+                self.registration_bytes[fabric] -= data.nbytes
+            raise
 
     def keep(self, data):
         if not data.flags.c_contiguous or not data.nbytes or data.dtype.hasobject:
@@ -124,34 +183,39 @@ class Pool:
                 self.cached -= size
                 if not group:
                     del self.free[size]
-            registered = []
-            try:
-                for fabric, addr in endpoints(session).items():
-                    if self.engines[addr].register_memory(region.address, region.size) != 0:
-                        raise RuntimeError(f"Mooncake {fabric} registration failed")
-                    registered.append((fabric, addr))
-                    self.registration_bytes[fabric] += region.size
-            except Exception:
-                for fabric, addr in registered:
-                    self.engines[addr].unregister_memory(region.address)
-                    self.registration_bytes[fabric] -= region.size
-                raise
+            if self.slab is None:
+                self._register(data, endpoints(session).items())
+            else:
+                view = self.slab.allocate(data.nbytes)
+                region = Region(self.site, session, view.ctypes.data, view.nbytes)
             key = secrets.token_hex(16)
             self.owners[key] = session
-            self.live[key] = data
+            self.live[key] = data if self.slab is None else view
             self.used += region.size
+        if self.slab is not None:
+            try:
+                np.copyto(view, data.reshape(-1).view(np.uint8))
+            except BaseException:
+                self.release(key)
+                raise
         return key, region
 
     def release(self, key):
         with self.lock:
             self._release(key)
 
-    def _release(self, key):
-        data = self.live[key]
-        for fabric, addr in endpoints(self.owners[key]).items():
+    def _unregister(self, data, devices):
+        for fabric, addr in devices:
             if self.engines[addr].unregister_memory(data.ctypes.data) != 0:
                 raise RuntimeError("Mooncake unregister failed")
             self.registration_bytes[fabric] -= data.nbytes
+
+    def _release(self, key):
+        data = self.live[key]
+        if self.slab is not None:
+            self.slab.release(data)
+        else:
+            self._unregister(data, endpoints(self.owners[key]).items())
         self.used -= data.nbytes
         del self.live[key], self.owners[key]
 
@@ -231,6 +295,10 @@ class Pool:
             self.cached = 0
         for key in idle:
             self.release(key)
+        with self.lock:
+            if self.slab is not None and not self.live:
+                self._unregister(self.slab.data, self._slab_endpoints)
+                self.slab = None
 
 
 def relay(address, pool, secret):

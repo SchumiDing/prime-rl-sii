@@ -1,0 +1,22 @@
+diff --git a/src/prime_rl/trainer/rl/train.py b/src/prime_rl/trainer/rl/train.py
+index b1fcd2de..41673377 100644
+--- a/src/prime_rl/trainer/rl/train.py
++++ b/src/prime_rl/trainer/rl/train.py
+@@ -6,4 +6,5 @@ from functools import partial
+ import time
+ import asyncio
++import os
+ from datetime import timedelta
+ from pathlib import Path
+@@ -199,4 +200,11 @@ def train(config: TrainerConfig):
+
+     # Set precision
++    if os.getenv("PRL_R3_CONFIG"):
++        from prime_rl.transports.r3p2p.qos import configure
++        from prime_rl.transports.r3p2p.runtime import config as pool_config
++
++        if settings := configure(pool_config(), training=True):
++            logger.info(f"Training communication QoS {settings}")
++
+     setup_moe_comm_env(config.model)
+     setup_torch_distributed(

@@ -59,6 +59,7 @@ def test_mixed_hop_registers_once_per_fabric(monkeypatch):
 
 
 def test_forced_protocol_scoped_to_engine_creation(monkeypatch):
+    monkeypatch.setenv("PRL_MOONCAKE_RDMA_DEVICES", "mlx5_0")
     module = pytest.importorskip("mooncake.engine")
     seen = []
 
@@ -67,6 +68,7 @@ def test_forced_protocol_scoped_to_engine_creation(monkeypatch):
             return '{"cpu:0":[["mlx5_0"],[]]}'
 
         def initialize(self, ip, mode, fabric, devices):
+            assert devices == ("mlx5_0" if fabric == "rdma" else "")
             seen.append((fabric, os.getenv("MC_FORCE_TCP"), os.getenv("MC_FORCE_HCA")))
             return 0
 
@@ -111,6 +113,7 @@ def test_weight_bundle_over_tcp(tmp_path, mode):
     for spec in config["ranks"].values():
         spec["capacity"] //= scale
         spec["occupied"] //= scale
+        spec["preallocate_source"] = mode in ("tree", "direct")
     root = tmp_path / "trainer"
     root.mkdir()
     (root / ".finished").touch()
@@ -126,6 +129,87 @@ def test_weight_bundle_over_tcp(tmp_path, mode):
             assert peer.pool.used == 0 and peer.peak <= peer.pool.capacity
         finally:
             peer.channels.close()
+            peer.pool.drain()
 
     with ThreadPoolExecutor(4) as pool:
         list(pool.map(run, config["ranks"]))
+
+
+def test_preallocated_source_reuses_registration_and_coalesces(monkeypatch):
+    ops = []
+
+    class Engine:
+        def get_rpc_port(self):
+            return 1234
+
+        def register_memory(self, address, size):
+            ops.append(("register", address, size))
+            return 0
+
+        def unregister_memory(self, address):
+            ops.append(("unregister", address))
+            return 0
+
+    monkeypatch.setattr(transport, "_engine", lambda *args: Engine())
+    pool = transport.Pool("source", "localhost", 32, "rdma", preallocate_source=True)
+    data = np.arange(8, dtype=np.uint8)
+    keys = [pool.keep(data)[0] for _ in range(4)]
+    data.fill(0)
+    assert pool.used == 32 and len(ops) == 1
+    for i in (0, 2):
+        pool.release(keys[i])
+    with pytest.raises(BufferError, match="contiguous"):
+        pool.keep(np.zeros(9, np.uint8))
+    assert pool.used == 16
+    pool.release(keys[1])
+    key, reg = pool.keep(np.ones(24, np.uint8))
+    assert reg.address == ops[0][1]
+    pool.drain()
+    np.testing.assert_array_equal(pool.live[keys[3]], np.arange(8))
+    for k in (key, keys[3]):
+        pool.release(k)
+    assert pool.slab.holes == [(0, 32)]
+    pool.drain()
+    assert pool.used == 0 and pool.registration_bytes["rdma"] == 0
+    assert ops == [("register", reg.address, 32), ("unregister", reg.address)]
+
+
+def test_qos_scopes_and_pacing(monkeypatch):
+    from prime_rl.transports.r3p2p import qos
+
+    for name in ("TORCH_NCCL_HIGH_PRIORITY", "MC_IB_TC", "MC_IB_SL", "NCCL_IB_SL", "NCCL_IB_TC"):
+        monkeypatch.delenv(name, raising=False)
+    cfg = dict(qos=dict(training_high_priority_stream=True, training_tc=186, trace_tc=0, trace_sl=2))
+    assert qos.configure({}, training=True) == {}
+    assert qos.configure(cfg, training=True) == {"TORCH_NCCL_HIGH_PRIORITY": "1", "NCCL_IB_TC": "186"}
+    assert "MC_IB_TC" not in os.environ
+    assert qos.configure(cfg) == {"MC_IB_TC": "0", "MC_IB_SL": "2"}
+    assert os.environ["NCCL_IB_TC"] == "186"
+    for k, v in [("training_tc", 256), ("training_sl", -1), ("training_high_priority_stream", 1), ("foo", 1)]:
+        with pytest.raises(ValueError):
+            qos.configure({"qos": {k: v}}, training=True)
+    for value in (0, float("inf"), True):
+        with pytest.raises(ValueError):
+            qos.ReadPacer(value)
+    waits = []
+    monkeypatch.setattr(qos.time, "monotonic", lambda: 100)
+    monkeypatch.setattr(qos.time, "sleep", waits.append)
+    pace = qos.ReadPacer(2)
+    pace("a", "b", 1 << 20)
+    pace("c", "b", 2 << 20)
+    pace("a", "b", 1 << 20)
+    assert waits == [0.5, 1.5]
+
+
+def test_qos_device_selection(monkeypatch):
+    from prime_rl.transports.r3p2p import qos
+
+    for key in ("NCCL_IB_HCA", "PRL_MOONCAKE_RDMA_DEVICES"):
+        monkeypatch.delenv(key, raising=False)
+    cfg = {"qos": {"training_hca": "=mlx5_0:1", "trace_devices": "mlx5_1"}}
+    assert qos.configure(cfg, training=True) == {"NCCL_IB_HCA": "=mlx5_0:1"}
+    assert qos.configure(cfg) == {"PRL_MOONCAKE_RDMA_DEVICES": "mlx5_1"}
+    with pytest.raises(ValueError, match="trace_devices"):
+        qos.configure({"qos": {"trace_devices": ""}})
+    with pytest.raises(ValueError, match="preallocate_source"):
+        qos.configure({"preallocate_source": "false"})

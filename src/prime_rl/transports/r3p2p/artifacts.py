@@ -214,6 +214,7 @@ class ArtifactPeer:
             spec["capacity"] - spec.get("occupied", 0),
             spec.get("protocol", "tcp"),
             peer_protocols=spec.get("peer_protocols"),
+            preallocate_source=spec.get("preallocate_source", False),
         )
         self.fingerprint = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
         self.peak = 0
