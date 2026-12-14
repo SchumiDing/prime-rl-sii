@@ -116,7 +116,9 @@ def summary(root, run):
                 stats[name] = items[0]
             else:
                 stats[name] = round(median(items), 7)
-                if name in ("e2e_s", "step_ms", "max_loss_diff"):
+                if name in ("e2e_s", "step_ms", "max_loss_diff") or (
+                    params.get("rail_test") and name in ("write_s", "stall_s", "train_s", "read_s")
+                ):
                     stats[name + "_samples"] = [round(x, 7) for x in items]
         report["groups"][key] = stats
     return report

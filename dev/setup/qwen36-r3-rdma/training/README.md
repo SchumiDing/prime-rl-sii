@@ -1,5 +1,6 @@
 # Three-host H200 measurements
 
+See the [seven-plus-one measurements](RAILS.md) for measured training costs, per-port traffic and replay E2E.
 See the [NCCL and RoCE priority follow-up](PRIORITY.md) for fixed-volume and replay comparisons, including the measured port traffic class.
 
 [Results by run](results.json) include the exact parameters, medians, individual E2E samples and three exit codes. Times use seconds unless labeled otherwise. [Configuration](../MOONCAKE.md#training-communication-and-stable-rdma-registrations) covers the trainer, publisher, relay and weights.
