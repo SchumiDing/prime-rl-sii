@@ -213,3 +213,20 @@ def test_qos_device_selection(monkeypatch):
         qos.configure({"qos": {"trace_devices": ""}})
     with pytest.raises(ValueError, match="preallocate_source"):
         qos.configure({"preallocate_source": "false"})
+
+
+def test_training_fifo_tc_is_process_scoped(monkeypatch):
+    from prime_rl.transports.r3p2p.qos import configure
+
+    monkeypatch.setenv("NCCL_IB_FIFO_TC", "18")
+    monkeypatch.setenv("NCCL_IB_TC", "186")
+    assert configure({}, training=True) == {}
+    cfg = {"qos": {"training_fifo_tc": 0}}
+    assert configure(cfg) == {}
+    assert os.environ["NCCL_IB_FIFO_TC"] == "18"
+    assert configure(cfg, training=True) == {"NCCL_IB_FIFO_TC": "0"}
+    assert os.environ["NCCL_IB_TC"] == "186"
+    for value in (True, -1, 256, "186"):
+        with pytest.raises(ValueError, match="training_fifo_tc"):
+            configure({"qos": {"training_fifo_tc": value}}, training=True)
+    assert os.environ["NCCL_IB_FIFO_TC"] == "0"

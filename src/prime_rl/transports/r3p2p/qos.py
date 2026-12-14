@@ -11,6 +11,7 @@ def configure(cfg, *, training=False):
     allowed = {
         "training_high_priority_stream",
         "training_tc",
+        "training_fifo_tc",
         "training_sl",
         "trace_tc",
         "trace_sl",
@@ -34,7 +35,10 @@ def configure(cfg, *, training=False):
         if not isinstance(high, bool):
             raise ValueError("training_high_priority_stream must be boolean")
         env["TORCH_NCCL_HIGH_PRIORITY"] = str(int(high))
-    for suffix, limit in (("tc", 255), ("sl", 15)):
+    fields = [("tc", 255), ("sl", 15)]
+    if training:
+        fields.append(("fifo_tc", 255))
+    for suffix, limit in fields:
         key = f"{prefix}_{suffix}"
         if key in qos:
             val = qos[key]

@@ -102,3 +102,9 @@ python3 summarize.py . 19
 ```
 
 For replay the initial 160 MiB R3 fixture stays pinned in addition to the timed samples. Increase capacity_mib when increasing the document count or width. The summarizer accepts multiple run IDs and checks paired receipts, rank digests, counts, Master accounting and optional driver exit receipts. It only emits metrics. Keep the control directory private and exclude it from published results.
+
+## Priority sweep
+
+Each process reads its FIFO and Mooncake traffic class during initialization. Use a fresh launch for every pair. In params-<run>.json, `training_fifo_tc` selects NCCL control TC, `trace_tc` selects Mooncake TC and `tc` sets the nonzero NCCL bulk TC. The harness clears the bulk TC and SL environment overrides during the interference test so each communicator can select its own class. The replay test keeps the chosen bulk TC across groups. Both tests disable forced high priority globally, then set the requested stream priority on the test groups. The three qos-*.json receipts describe the requested environment. Switch and NIC mappings must be established separately.
+
+For the fixed-byte test, `"fixed_pacing_pct": [65, 75, 85]` adds three high-stream, nonzero training TC cases using the indicated percentages of the fixture's measured standalone read bandwidth. The limiter operates per reader. Compare against `fixed/both` in the same launch. For replay, use `"compare_streams": true` and keep the documents, model and publication settings fixed.

@@ -16,6 +16,15 @@ def summary(root, run):
     folder = root / f"batch-{run}"
     params.pop("hosts", None)
     report = dict(params=params)
+    if "training_fifo_tc" in params or "trace_tc" in params:
+        for node in range(3):
+            env = read(folder / f"qos-{node}.json")
+            assert env["NCCL_IB_TC"] == (str(params["tc"]) if params.get("replay") else None)
+            assert env["MC_IB_TC"] == str(params.get("trace_tc", 0))
+            assert env["TORCH_NCCL_HIGH_PRIORITY"] == "0"
+            if "training_fifo_tc" in params:
+                assert env["NCCL_IB_FIFO_TC"] == str(params["training_fifo_tc"])
+        report["qos_env_nodes_checked"] = 3
     if (folder / "transmitted.json").exists():
         report["source_port_tx_bytes"] = read(folder / "transmitted.json")
     exits = [root / f"exit-{run}.{i}.json" for i in range(3)]
@@ -47,7 +56,9 @@ def summary(root, run):
             if fixed:
                 assert row["reads"] == 2 * params["ng"] * params["quota"]
             rows[("fixed/" if fixed else "continuous/") + row["mode"]].append(row)
-        assert len(rows) == 11
+        count = 4 if params.get("protocol") == "tcp" else 6
+        extra = len(params.get("fixed_pacing_pct", [])) if count == 6 else 0
+        assert len(rows) == count + (count - 1 + extra if params.get("fixed", True) else 0)
     if params.get("broadcast"):
         checksums = [read(folder / f"verified-{i}.json") for i in range(3)]
         assert checksums[0] == checksums[1] == checksums[2]

@@ -536,3 +536,20 @@ The role-local `PRL_R3_CONFIG` accepts optional fields like these. Choose device
 * The trainer applies `NCCL_IB_HCA` and `TORCH_NCCL_HIGH_PRIORITY` before distributed setup. High priority applies to NCCL CUDA streams. It cannot order Mooncake's CPU-initiated RDMA requests on the wire. The optional integer pairs `training_tc` / `training_sl` and `trace_tc` / `trace_sl` set `NCCL_IB_TC` / `NCCL_IB_SL` and `MC_IB_TC` / `MC_IB_SL` respectively. TC is 0–255 and SL is 0–15. Check the site's QoS mapping before overriding these. Settings are process-wide, inherited defaults stay in effect for omitted fields. Set them before creating the first communicator or transfer engine. See [PyTorch NCCL environment](https://docs.pytorch.org/docs/main/torch_nccl_environment_variables.html) and [NCCL communicator options](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/api/types.html#ncclconfig-t).
 * Configure `trace_devices` on both ends. This passes the device selector to the Mooncake RDMA binding. Check the selected HCA in its startup output, especially with older versions. TCP paths do not use this selector. A positive `qos.read_mib_s` spaces read starts within one consuming pool across worker threads. The first batch can burst and the process count multiplies the aggregate rate. Staging is exempt. A cap can increase total completion time.
 * With `preallocate_source` each publisher or relay reserves its entire `capacity_mib` once and registers the region on every configured engine and fabric. Source data is copied in. Acknowledged ranges are coalesced and reused, which keeps remote keys stable. Leave room for temporary arrays and each process's other allocations. A contiguous allocation can fail with fragmented free space. Reader scratch caching remains separate. To opt in for weights, place the same boolean under each participating `ranks` entry. Its registration size is that rank's capacity minus occupied bytes. Use `drain()` at shutdown after all outstanding releases. The default is dynamic registration.
+
+### NCCL credit-return traffic
+
+Set `qos.training_fifo_tc` (integer 0–255) to select the traffic class for NCCL's small credit-return writes independently of bulk training traffic. Prime-RL applies [NCCL_IB_FIFO_TC](https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2297/user-guide/docs/env.html#nccl-ib-fifo-tc) before initializing the default process group. Omitting the key preserves the existing environment. Use only traffic classes configured for the site. TC numbers do not imply a priority ordering. CUDA high-priority streams affect GPU kernel scheduling and [cannot preempt already executing kernels](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html#stream-priorities).
+
+For example, on the measured cluster the training allocation supplied TC186. This opt-in comparison pins both kinds of training traffic to 186 and requests TC0 for Mooncake. Apply the trace setting at both endpoints before any Mooncake engine starts.
+
+```json
+{
+  "qos": {
+    "training_high_priority_stream": true,
+    "training_tc": 186,
+    "training_fifo_tc": 186,
+    "trace_tc": 0
+  }
+}
+```

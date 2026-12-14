@@ -12,7 +12,7 @@ import numpy as np
 
 from prime_rl.transports.batch.types import RoutedExperts
 from prime_rl.transports.r3p2p.layout import Layout
-from prime_rl.transports.r3p2p.qos import ReadPacer
+from prime_rl.transports.r3p2p.qos import ReadPacer, configure
 from prime_rl.transports.r3p2p.runtime import Writer, new_pool
 from prime_rl.transports.r3p2p.transport import Region, select
 
@@ -220,9 +220,14 @@ def trainer(rank):
     iters = OPT.get("steps", 30)
     results = []
 
+    percentages = OPT.get("fixed_pacing_pct", [])
+    if any(type(v) is not int or not 0 < v < 100 for v in percentages) or len(set(percentages)) != len(percentages):
+        raise ValueError("fixed_pacing_pct requires unique integer percentages in (0, 100)")
+    limits = {f"both-{v}pct": v / 100 for v in percentages}
+
     def measure(mode, rep, quota=0, rate=0):
         key = (mode in ("high", "both"), tc if mode in ("tc", "both") else 0)
-        net = nets[key]
+        net = nets[(True, tc) if mode in limits else key]
         moving = mode != "solo"
         if moving:
             pipe.send((mode, quota, rate))
@@ -294,12 +299,14 @@ def trainer(rank):
         for mode in modes:
             measure(mode, i, rate=only["gbps"] * 1e9 * 0.55 / W if mode == "paced" else 0)
         if OPT.get("fixed", True):
-            for mode in (
-                ["default", "high", "tc", "both", "paced"] if i % 2 == 0 else ["paced", "both", "tc", "high", "default"]
-            ):
-                if OPT.get("protocol") == "tcp" and mode in ("tc", "both"):
+            fixed = ["default", "high", "tc", "both", "paced", *limits]
+            if i % 2:
+                fixed.reverse()
+            for mode in fixed:
+                if OPT.get("protocol") == "tcp" and (mode in ("tc", "both") or mode in limits):
                     continue
-                measure(mode, i, quota, rate=only["gbps"] * 1e9 * 0.55 / W if mode == "paced" else 0)
+                fraction = 0.55 if mode == "paced" else limits.get(mode, 0)
+                measure(mode, i, quota, rate=only["gbps"] * 1e9 * fraction / W)
     pipe.send(("end", 0, 0))
     p.join(15)
     assert p.exitcode == 0
@@ -323,8 +330,13 @@ def launch():
     os.environ["PRL_NODE_IP"] = host_addr(NODE)
     print("QOS IP", NODE, host_addr(NODE), flush=True)
     hca = OPT.get("devices", ["mlx5_0"] * 3)[NODE]
-    if OPT.get("compare_streams"):
-        os.environ["TORCH_NCCL_HIGH_PRIORITY"] = "0"
+    # Explicit process-group options drive the comparison, including the normal-stream arm.
+    os.environ["TORCH_NCCL_HIGH_PRIORITY"] = "0"
+    settings = {"trace_tc": OPT.get("trace_tc", 0)}
+    if "training_fifo_tc" in OPT:
+        settings["training_fifo_tc"] = OPT["training_fifo_tc"]
+    configure({"qos": settings}, training=True)
+    configure({"qos": settings})
     os.environ.update(
         PRL_MOONCAKE_RDMA_DEVICES=hca,
         NCCL_IB_HCA="=" + OPT.get("training_hca", hca) + ":1",
@@ -332,7 +344,6 @@ def launch():
         NCCL_IB_GID_INDEX="3",
         MC_GID_INDEX="3",
         NCCL_IB_DISABLE="0",
-        MC_IB_TC="0",
         NCCL_DEBUG="INFO",
         NCCL_DEBUG_SUBSYS="NET",
         NCCL_CROSS_NIC="0",
@@ -350,6 +361,20 @@ def launch():
             NCCL_SOCKET_NTHREADS="2",
             NCCL_NSOCKS_PERTHREAD="4",
         )
+    save(
+        f"qos-{NODE}",
+        {
+            key: os.getenv(key)
+            for key in (
+                "NCCL_IB_HCA",
+                "NCCL_IB_TC",
+                "NCCL_IB_FIFO_TC",
+                "TORCH_NCCL_HIGH_PRIORITY",
+                "MC_IB_TC",
+                "PRL_MOONCAKE_RDMA_DEVICES",
+            )
+        },
+    )
     if NODE == 2:
         source()
     else:
