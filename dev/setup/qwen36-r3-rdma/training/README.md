@@ -153,3 +153,23 @@ For the three-host harness, start with the [reproduction recipe](#reproduce), us
 Add mlx5_7 to the training list for the eight-port shared baseline. Replace mlx5_6 with mlx5_7 for a seven-port control that still shares a port. Use the same port selection with replay enabled and the same documents and model seed. A new process group is created for each launch. The stress test uses one normal-stream group for solo, continuous and fixed reads. It reverses the trial order on alternating repetitions.
 
 To check isolation, inspect both trainers' `solo_probe` TX and `rdma_probe` RX byte counts in the summary. These warmup intervals measure training alone and reads alone respectively. Probe synchronization generates a small amount of additional traffic. `traffic_by_node` covers the whole case including warmup. Counters include unrelated traffic on the host and can differ from application payload sizes. Missing ports do not establish isolation.
+
+### Cross adapter layout with NCCL stream priority
+
+Keep the same three hosts for all eight launches. Set both `rail_test` and `compare_streams` to true with the adapter settings above. Each trainer keeps all eight GPUs. The shared layout adds `mlx5_7` to the training list while Mooncake stays on that port. Keep bulk, FIFO and trace traffic classes fixed across the four cells. Each launch creates a normal and a high-priority NCCL process group. Each group gets the same model seed, warmup length and number of optimizer steps.
+
+| Runs in order | Training port counts | Workload per repetition | Repetitions per launch |
+|---|---|---|---:|
+| 41–44 | 8, 7, 7, 8 | Replay, eight 524288-token documents, raw 2N, both streams | 6 |
+| 45–48 | 7, 8, 8, 7 | Solo, continuous reads and fixed 286 reads per rank, 26 steps each, both streams | 4 |
+
+For replay use `replay=true`, `master=true`, `slab=true`, `capacity_mib=6144`, `encoder_width=256`, `window=2`, `steps=8`, `tokens=524288` and `modes=["raw2N"]`. For stress use the example above with `repeats=4`. Each stress repetition pairs normal and high for each load, reversing the full sequence every other repetition. The two solo probes check training port use for both communicators. The RDMA probe checks the read path.
+
+When following the [launcher recipe](#reproduce), generate a random `worker_id` once per persistent node launcher and include it alongside `code` in every `exit-<run>.<node>.json`. Keep the same launcher alive between runs. Wait for all three successful exits before advancing. Run the following in the shared work directory.
+
+```bash
+python3 summarize.py . 41 42 43 44 45 46 47 48 > factorial-results.json
+python3 factorial.py factorial-results.json
+```
+
+The comparison checks launcher identities, per-workload settings, replay digests and read counts. It pools timed trials for each cell, reports the two launch medians separately and pairs stream priorities by repetition within a launch. A positive paired reduction means a faster high-priority run. The two port layouts use separate communicators in separate launches, so compare their distributions and check both launch orders.

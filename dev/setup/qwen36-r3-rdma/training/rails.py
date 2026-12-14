@@ -38,3 +38,12 @@ def delta(before, after):
             raise ValueError(f"Counter reset on {hca}")
         changes[hca] = values
     return dict(sorted(changes.items()))
+
+
+def rail_arms(quota, compare_streams, rep):
+    """Pair streams within a load, reversing both orders every other repeat."""
+    arms = [("solo", 0), ("tc", 0), ("tc", quota)]
+    if compare_streams:
+        high = {"solo": "high-solo", "tc": "both"}
+        arms = [(mode, n) for normal, n in arms for mode in (normal, high[normal])]
+    return arms[::-1] if rep % 2 else arms

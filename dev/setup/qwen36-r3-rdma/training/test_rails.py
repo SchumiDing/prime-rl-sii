@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from rails import delta, selector, snapshot
+from rails import delta, rail_arms, selector, snapshot
 from summarize import summary
 
 
@@ -28,10 +28,19 @@ def test_port_data_units_and_resets(tmp_path):
         delta(last, first)
 
 
+def test_paired_load_order():
+    assert rail_arms(286, False, 0) == [("solo", 0), ("tc", 0), ("tc", 286)]
+    paired = [("solo", 0), ("high-solo", 0), ("tc", 0), ("both", 0), ("tc", 286), ("both", 286)]
+    assert rail_arms(286, True, 0) == paired
+    assert rail_arms(286, True, 1) == paired[::-1]
+
+
+@pytest.mark.parametrize("compare", [False, True])
 @pytest.mark.parametrize("count", [7, 8])
-def test_rail_receipts(tmp_path, count):
+def test_rail_receipts(tmp_path, count, compare):
     devices = [f"mlx5_{i}" for i in range(count)]
     params = dict(rail_test=True, training_hcas=devices, devices=["mlx5_7"] * 3, ng=8, quota=286, repeats=1, trace_tc=0)
+    params["compare_streams"] = compare
     (tmp_path / "params-1.json").write_text(json.dumps(params))
     folder = tmp_path / "batch-1"
     folder.mkdir()
@@ -46,11 +55,17 @@ def test_rail_receipts(tmp_path, count):
         (folder / f"qos-{i}.json").write_text(json.dumps(env))
         (folder / f"traffic-{i}.json").write_text("{}")
         if i < 2:
-            for label in ("rdma", "solo"):
+            for label in ("rdma", "solo", "high-solo"):
                 (folder / f"probe-{label}-{i}.json").write_text("{}")
-    rows = [dict(mode=m, quota=q, reads=q * 16, rep=0, e2e_s=1) for m, q in [("solo", 0), ("tc", 0), ("tc", 286)]]
+    rows = [dict(mode=m, quota=q, reads=q * 16, rep=0, e2e_s=1) for m, q in rail_arms(286, compare, 0)]
     (folder / "results.json").write_text(json.dumps(rows))
     assert summary(tmp_path, 1)["groups"]["fixed/tc"]["reads"] == 4576
+    if compare:
+        assert summary(tmp_path, 1)["groups"]["fixed/both"]["reads"] == 4576
+        (folder / "results.json").write_text(json.dumps(rows[:-1]))
+        with pytest.raises(AssertionError):
+            summary(tmp_path, 1)
+        (folder / "results.json").write_text(json.dumps(rows))
     env["NCCL_IB_HCA"] = "=mlx5_7:1"
     (folder / "qos-0.json").write_text(json.dumps(env))
     with pytest.raises(AssertionError):

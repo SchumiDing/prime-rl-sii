@@ -9,7 +9,7 @@ from multiprocessing import get_context
 from pathlib import Path
 
 import numpy as np
-from rails import delta, selector, snapshot
+from rails import delta, rail_arms, selector, snapshot
 
 from prime_rl.transports.batch.types import RoutedExperts
 from prime_rl.transports.r3p2p.layout import Layout
@@ -206,6 +206,8 @@ def trainer(rank):
         groups.extend([(False, tc), (True, tc)])
     if OPT.get("rail_test"):
         groups = [(False, tc)]
+        if OPT.get("compare_streams"):
+            groups.append((True, tc))
     for high, tag in groups:
         opts = dist.ProcessGroupNCCL.Options(is_high_priority_stream=high)
         opts.config.traffic_class = tag
@@ -231,9 +233,9 @@ def trainer(rank):
     def measure(mode, rep, quota=0, rate=0):
         key = (mode in ("high", "both"), tc if mode in ("tc", "both") else 0)
         if OPT.get("rail_test"):
-            key = (False, tc)
+            key = (mode in ("both", "high-solo"), tc)
         net = nets[(True, tc) if mode in limits else key]
-        moving = mode != "solo"
+        moving = mode not in ("solo", "high-solo")
         if moving:
             pipe.send((mode, quota, rate))
             assert pipe.recv() == "armed"
@@ -303,14 +305,13 @@ def trainer(rank):
 
     only = probe("rdma")
     solo = probe("solo")
+    if OPT.get("rail_test") and OPT.get("compare_streams"):
+        probe("high-solo")
     quota = max(1, round(only["gbps"] * 1e9 * solo["train_s"] * 0.85 / (B * W)))
     quota = OPT.get("quota", quota)
     for i in range(OPT.get("repeats", 3)):
         if OPT.get("rail_test"):
-            arms = [("solo", 0), ("tc", 0), ("tc", quota)]
-            if i % 2:
-                arms.reverse()
-            for mode, count in arms:
+            for mode, count in rail_arms(quota, OPT.get("compare_streams"), i):
                 measure(mode, i, count)
             continue
         modes = ["solo", "default", "high", "tc", "both", "paced"]

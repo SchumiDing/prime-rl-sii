@@ -38,7 +38,10 @@ def summary(root, run):
             assert env["NCCL_IB_HCA"] == selector(params["training_hcas"])
             assert env["PRL_MOONCAKE_RDMA_DEVICES"] == params["devices"][node]
         if not params.get("replay"):
-            for name in ("solo", "rdma"):
+            probes = ["solo", "rdma"]
+            if params.get("compare_streams"):
+                probes.append("high-solo")
+            for name in probes:
                 report[f"{name}_probe"] = [read(folder / f"probe-{name}-{i}.json") for i in range(2)]
     if "training_fifo_tc" in params or "trace_tc" in params:
         for node in range(3):
@@ -61,7 +64,11 @@ def summary(root, run):
         report["global_port_tc_by_node"] = classes
     exits = [root / f"exit-{run}.{i}.json" for i in range(3)]
     if any(p.exists() for p in exits):
-        report["exits"] = [read(p)["code"] for p in exits]
+        receipts = [read(p) for p in exits]
+        if any("worker_id" in r for r in receipts):
+            # One random ID per long-lived launcher, independent of the hostname.
+            report["workers"] = [r["worker_id"] for r in receipts]
+        report["exits"] = [r["code"] for r in receipts]
         assert report["exits"] == [0, 0, 0]
     if params.get("master"):
         report["accounting"] = read(folder / "accounting.json")
@@ -91,7 +98,10 @@ def summary(root, run):
         count = 4 if params.get("protocol") == "tcp" else 6
         extra = len(params.get("fixed_pacing_pct", [])) if count == 6 else 0
         if params.get("rail_test"):
-            assert set(rows) == {"continuous/solo", "continuous/tc", "fixed/tc"}
+            expected = {"continuous/solo", "continuous/tc", "fixed/tc"}
+            if params.get("compare_streams"):
+                expected.update({"continuous/high-solo", "continuous/both", "fixed/both"})
+            assert set(rows) == expected
         else:
             assert len(rows) == count + (count - 1 + extra if params.get("fixed", True) else 0)
     if params.get("broadcast"):
@@ -106,7 +116,8 @@ def summary(root, run):
     report["groups"] = {}
     for key, values in rows.items():
         count = params.get("broadcast_repeats", 4) if key.startswith("weights/") else params["repeats"]
-        assert sorted(v["rep"] for v in values) == list(range(count))
+        values.sort(key=lambda v: v["rep"])
+        assert [v["rep"] for v in values] == list(range(count))
         stats = {}
         for name in values[0]:
             if name in ("rep", "mode"):
