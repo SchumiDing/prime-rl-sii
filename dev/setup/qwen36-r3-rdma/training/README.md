@@ -1,5 +1,7 @@
 # Three-host H200 measurements
 
+For a direct comparison, see [port isolation and NCCL priority on the same three hosts](FACTORIAL.md).
+
 See the [seven-plus-one measurements](RAILS.md) for measured training costs, per-port traffic and replay E2E.
 See the [NCCL and RoCE priority follow-up](PRIORITY.md) for fixed-volume and replay comparisons, including the measured port traffic class.
 

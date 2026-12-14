@@ -34,6 +34,8 @@ def test_pairs_and_medians():
     assert result["replay_s/8"]["normal"] == 2.5
     assert result["replay_s/8"]["high_faster"] == 2
     assert result["loaded_ms/7"]["pairs"] == 4
+    assert result["replay_s/8"]["without_first_pair"] == {"normal": 51.5, "high": 2}
+    assert "without_first_pair" not in result["loaded_ms/7"]
 
 
 def test_mixed_launchers_or_inputs():

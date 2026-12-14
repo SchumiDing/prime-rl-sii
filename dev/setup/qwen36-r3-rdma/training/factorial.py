@@ -62,6 +62,12 @@ def compare(reports):
                 "paired_median_reduction_pct": median(100 * (1 - b / a) for a, b in zip(normal, high, strict=True)),
                 "launch_medians": [[median(a), median(b)] for a, b in runs],
             }
+            if metric == "replay_s" and all(len(a) > 1 for a, _ in runs):
+                # The first timed 2N trial always uses the normal stream after 4N warmup.
+                output[f"{metric}/{count}"]["without_first_pair"] = {
+                    name: median(value for run in runs for value in run[i][1:])
+                    for i, name in enumerate(("normal", "high"))
+                }
     return output
 
 
