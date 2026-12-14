@@ -392,6 +392,13 @@ def launch():
 if __name__ == "__main__":
     from controller import master
 
+    # Image pulls can stagger host startup by minutes. Start the shorter
+    # communicator and reader timeouts only after all launchers arrive.
+    save(f"arrived-{NODE}", True)
+    deadline = NOW() + OPT.get("arrival_timeout_s", 900)
+    for node in range(3):
+        wait(f"arrived-{node}", deadline - NOW())
+
     def execute():
         with master():
             launch()

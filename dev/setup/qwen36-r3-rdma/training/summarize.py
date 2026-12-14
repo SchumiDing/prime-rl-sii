@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 from collections import defaultdict
 from pathlib import Path
 from statistics import median
@@ -9,6 +10,18 @@ from statistics import median
 
 def read(path):
     return json.loads(path.read_text())
+
+
+def priority_bytes(path):
+    """Keep only per-priority byte deltas. Interface names are host-specific."""
+    counters = defaultdict(int)
+    for key, delta in read(path).items():
+        match = re.search(r"-(?P<counter>(?:tx|rx)_prio[0-7]_bytes)$", key)
+        if match:
+            if delta < 0:
+                raise ValueError("NIC counters reset during the measurement")
+            counters[match["counter"]] += delta
+    return dict(counters)
 
 
 def summary(root, run):
@@ -27,6 +40,14 @@ def summary(root, run):
         report["qos_env_nodes_checked"] = 3
     if (folder / "transmitted.json").exists():
         report["source_port_tx_bytes"] = read(folder / "transmitted.json")
+    ports = [root / f"ports-{run}.{i}.json" for i in range(3)]
+    if all(p.exists() for p in ports):
+        report["priority_bytes_by_node"] = [priority_bytes(p) for p in ports]
+    tc_paths = [root / f"port-tc-{run}.{i}.json" for i in range(3)]
+    if all(p.exists() for p in tc_paths):
+        classes = [read(p) for p in tc_paths]
+        assert all(value is None or type(value) is int for value in classes)
+        report["global_port_tc_by_node"] = classes
     exits = [root / f"exit-{run}.{i}.json" for i in range(3)]
     if any(p.exists() for p in exits):
         report["exits"] = [read(p)["code"] for p in exits]

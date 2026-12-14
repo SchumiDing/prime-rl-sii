@@ -1,5 +1,7 @@
 # Three-host H200 measurements
 
+See the [NCCL and RoCE priority follow-up](PRIORITY.md) for fixed-volume and replay comparisons, including the measured port traffic class.
+
 [Results by run](results.json) include the exact parameters, medians, individual E2E samples and three exit codes. Times use seconds unless labeled otherwise. [Configuration](../MOONCAKE.md#training-communication-and-stable-rdma-registrations) covers the trainer, publisher, relay and weights.
 
 Two nodes each ran eight FSDP ranks. The third served host memory via Mooncake RDMA. The scheduler allocated 24 H200s. Only 16 participated in training. We used PyTorch 2.13.0+cu130, NCCL 2.29.7, Mooncake Transfer Engine 0.3.14, RoCE GID 3 and 400 Gb/s links. All three nodes were in one facility.
@@ -108,3 +110,16 @@ For replay the initial 160 MiB R3 fixture stays pinned in addition to the timed 
 Each process reads its FIFO and Mooncake traffic class during initialization. Use a fresh launch for every pair. In params-<run>.json, `training_fifo_tc` selects NCCL control TC, `trace_tc` selects Mooncake TC and `tc` sets the nonzero NCCL bulk TC. The harness clears the bulk TC and SL environment overrides during the interference test so each communicator can select its own class. The replay test keeps the chosen bulk TC across groups. Both tests disable forced high priority globally, then set the requested stream priority on the test groups. The three qos-*.json receipts describe the requested environment. Switch and NIC mappings must be established separately.
 
 For the fixed-byte test, `"fixed_pacing_pct": [65, 75, 85]` adds three high-stream, nonzero training TC cases using the indicated percentages of the fixture's measured standalone read bandwidth. The limiter operates per reader. Compare against `fixed/both` in the same launch. For replay, use `"compare_streams": true` and keep the documents, model and publication settings fixed.
+
+### Host startup and priority counters
+
+Each launcher writes an arrival marker in the run directory. All three markers must be present before process groups, the Master and per-reader readiness timers start. Set `arrival_timeout_s` to change the 900 s host wait. Use a fresh directory or run number so an earlier marker cannot satisfy the barrier.
+
+To include Linux Mellanox per-priority counters copy `port-priority.c` into the shared working directory along with the Python scripts. Compile the helper once. On each node substitute the wrapper for the direct benchmark command.
+
+```bash
+gcc -O2 -Wall -o port-priority port-priority.c
+BENCH_COUNTER_HCA=mlx5_0 python3 counters.py "$NODE" 26
+```
+
+The helper uses read-only ethtool requests. The wrapper measures the entire local benchmark process including warmup and all arms. These interface counts may include other traffic. They can confirm a class carried bytes but cannot separate individual communicators or measure switch scheduling. The summarizer records available byte deltas by priority and node, without interface names. An empty mapping means no nonzero priority byte deltas were available.

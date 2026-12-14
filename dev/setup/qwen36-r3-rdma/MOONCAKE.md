@@ -539,6 +539,8 @@ The role-local `PRL_R3_CONFIG` accepts optional fields like these. Choose device
 
 ### NCCL credit-return traffic
 
+See the [priority measurements](training/PRIORITY.md). Check the host's global RoCE traffic-class override and actual per-priority byte counters before interpreting TC0 vs TC186. On the tested hosts the global value was 186 even with a process requesting TC0.
+
 Set `qos.training_fifo_tc` (integer 0–255) to select the traffic class for NCCL's small credit-return writes independently of bulk training traffic. Prime-RL applies [NCCL_IB_FIFO_TC](https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2297/user-guide/docs/env.html#nccl-ib-fifo-tc) before initializing the default process group. Omitting the key preserves the existing environment. Use only traffic classes configured for the site. TC numbers do not imply a priority ordering. CUDA high-priority streams affect GPU kernel scheduling and [cannot preempt already executing kernels](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html#stream-priorities).
 
 For example, on the measured cluster the training allocation supplied TC186. This opt-in comparison pins both kinds of training traffic to 186 and requests TC0 for Mooncake. Apply the trace setting at both endpoints before any Mooncake engine starts.
