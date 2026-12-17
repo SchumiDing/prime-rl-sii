@@ -118,6 +118,9 @@ class Pool:
     ):
         self.master = None
         self.offload_path = None
+        self.ip = ip
+        self.disk_secret = b""
+        self.hdd_bytes = 0
         self.offload_on_evict = False
         self.staging_bytes = 0
         self.protocol = protocol
@@ -262,9 +265,14 @@ class Pool:
                     continue
                 if i > start:
                     parts.append(self.read(sources[start:i], None if originals is None else originals[start:i]))
-                parts.append(load_frame(self.offload_path, r))
-                with self.lock:
-                    self.bytes["disk"] += r.size
+                if "owner" in r.session:
+                    from .hdd import pull
+
+                    parts.append(pull(self, r))
+                else:
+                    parts.append(load_frame(self.offload_path, r))
+                    with self.lock:
+                        self.bytes["disk"] += r.size
                 start = i + 1
             if start < len(sources):
                 parts.append(self.read(sources[start:], None if originals is None else originals[start:]))

@@ -95,6 +95,14 @@ if (( role == 1 )); then sync_role=trainer; site=train; fi
 export PRL_MOONCAKE_PROTOCOL=${PRL_MOONCAKE_PROTOCOL:-tcp}
 case "$PRL_MOONCAKE_PROTOCOL" in tcp|rdma) ;; *) echo "Unknown Mooncake protocol" >&2; exit 2 ;; esac
 if [[ -z ${PRL_R3_CONFIG:-} ]]; then
+    if [[ -n ${PRL_R3_OFFLOAD_LOCAL_PATH:-} && -z ${PRL_R3_SECRET_FILE:-} ]]; then
+        export PRL_R3_SECRET_FILE="$state/replay.key"
+        if (( role == 0 )); then
+            head -c 32 /dev/urandom > "$state/replay.key.tmp"
+            mv "$state/replay.key.tmp" "$PRL_R3_SECRET_FILE"
+        fi
+        await_file "$PRL_R3_SECRET_FILE"
+    fi
     export PRL_R3_CONFIG="$PRL_LOCAL_DIR/r3.json"
     cat > "$PRL_R3_CONFIG" <<EOF
 {"site":"$site","target":"train","cp":4,"capacity_mib":8192,"protocol":"$PRL_MOONCAKE_PROTOCOL",

@@ -1,14 +1,11 @@
-"""Write-through sample storage for the Mooncake Transfer Engine client.
-
-GPFS holds encoded frames plus an atomic index. No native address or session
-survives the publishing process. Only the owning producer changes its index.
-"""
+"""Write-through Mooncake replay with shared indexes and shared or producer-local frames."""
 
 from __future__ import annotations
 
 import copy
 import fcntl
 import hashlib
+import itertools
 import os
 import re
 import threading
@@ -130,7 +127,7 @@ class Resident:
     def __init__(self, cache, ticket, sites):
         self.cache, self.ticket, self.sites = cache, ticket, sites
         self.regions = {}
-        self.local = []
+        self.local = {}
         self.remote = []
 
     def release(self):
@@ -140,7 +137,7 @@ class Resident:
             publisher._call(site, release=pin)
             self.remote.pop()
         while self.local:
-            publisher.pool.release(self.local.pop())
+            publisher.pool.release(self.local.popitem()[1])
         if self.ticket is not None:
             self.cache.call("release", ticket=self.ticket)
             self.ticket = None
@@ -157,19 +154,28 @@ class FrameCache:
         if pool.master:
             self.call = pool.master.call
         else:
-            controller = Placement([Link(**edge) for edge in cfg["links"]])
-            epoch = controller.dispatch("register", "local", site=pool.site, capacity=pool.capacity)
+            controller = Placement([Link(**edge) for edge in cfg["links"]], cfg.get("site_bytes"))
+            epoch = controller.dispatch(
+                "register", "local", site=pool.site, capacity=pool.capacity - self.scratch, scratch=self.scratch
+            )
             self.call = lambda op, **kw: controller.dispatch(op, "local", epoch, **kw)
         self.costs = dict(
             scratch=self.scratch,
             peers=self.publisher.peers,
             disk_mib_s=cfg.get("offload_read_mib_s", 120),
             disk_latency_ms=cfg.get("offload_latency_ms", 8),
+            local_hdd=bool(cfg.get("offload_local_path")),
         )
 
-    def reserve(self, record, indexes):
+    def reserve(self, record, indexes, candidates):
         blocks = [record["blocks"][i][1:3] for i in indexes]
-        ticket, sites = self.call("cache", blocks=blocks, **self.costs)
+        offers = [(lease.ticket, size, dst) for lease, _, size, dst in candidates]
+        ticket, (sites, evicted) = self.call("cache", blocks=blocks, victims=offers, **self.costs)
+        for n in evicted:
+            lease, i, _, _ = candidates[n]
+            self.publisher.pool.release(lease.local.pop(i))
+            del lease.regions[i]
+            lease.sites.pop(i)
         return Resident(self, ticket, dict(zip(indexes, sites, strict=True)))
 
     def fill(self, resident, path, record, buffers):
@@ -189,7 +195,7 @@ class FrameCache:
                 buf = np.frombuffer(data, np.uint8).copy()
                 if site == pool.site:
                     key, region = pool.keep(buf)
-                    resident.local.append(key)
+                    resident.local[i] = key
                 else:
                     # A relay owns the only resident copy. Reserve a bounded sender slot
                     # even when all persistent source segments have been assigned.
@@ -203,7 +209,7 @@ class FrameCache:
 
 
 class DurableSamples:
-    """Per-producer FIFO, with a single GPFS writer across restarts."""
+    """One producer owns each durable index and protects its oldest pending sample."""
 
     def __init__(self, writer, cfg):
         self.writer = writer
@@ -212,12 +218,26 @@ class DurableSamples:
         self.directory = self.root / self.rank
         self.objects = self.directory / "objects"
         self.index = self.directory / "index"
-        for directory in (self.objects, self.index):
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            _sync(directory.parent)
+        self.index.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _sync(self.directory)
         _sync(self.root)
         self.owner = (self.directory / "owner.lock").open("a")
         fcntl.flock(self.owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        local = cfg.get("offload_local_path")
+        volume = self.directory / "local-volume"
+        if local:
+            base = Path(local)
+            if not base.is_absolute():
+                raise ValueError("offload_local_path must be absolute")
+            if not volume.exists():
+                if any(self.index.iterdir()):
+                    raise ValueError("cannot switch replay storage with outstanding samples")
+                atomic(volume, uuid.uuid4().hex.encode())
+            self.objects = base / self.rank / _name(volume.read_text()) / "objects"
+        elif volume.exists():
+            raise ValueError("restore requires the producer's original local HDD")
+        self.objects.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _sync(self.objects.parent)
         self.lock = threading.RLock()
         self.cache = FrameCache(writer, cfg)
         self.workers = cfg.get("restore_workers", 4)
@@ -227,6 +247,11 @@ class DurableSamples:
         self.watermark = self.directory / "committed"
         self.committed = int(self.watermark.read_text()) if self.watermark.exists() else -1
         self._recover()
+        self.hdd = None
+        if local:
+            from .hdd import serve
+
+            self.hdd = serve(self)
 
     def _save(self, key, record):
         data = msgspec.msgpack.encode(record)
@@ -281,19 +306,36 @@ class DurableSamples:
         atomic(self.directory / "current", url.encode())
         atomic(alias, self.rank.encode())
 
-    def _reserve(self, key):
+    def _victims(self, key):
+        # The oldest live sample has priority. Claimed descriptors cannot move.
+        oldest = next((k for k, r in self.records.items() if r["state"] == "live"), None)
+        for other in reversed(self.resident):
+            prev = self.records[other]
+            if other in (key, oldest) or prev["state"] != "live":
+                continue
+            for lease in self.resident[other]:
+                for i in lease.local:
+                    _, size, dst, _ = prev["blocks"][i]
+                    yield lease, i, size, dst
+
+    def _reserve(self, key, *, rebalance=False):
         record = self.records[key]
         used = set()
         for lease in self.resident.get(key, []):
             used.update(lease.regions)
-        return self.cache.reserve(record, [i for i in range(len(record["blocks"])) if i not in used])
+        candidates = list(itertools.islice(self._victims(key), 4096)) if rebalance else []
+        return self.cache.reserve(record, [i for i in range(len(record["blocks"])) if i not in used], candidates)
 
     def _fill(self, key, lease, buffers=None):
         if not any(site is not None for site in lease.sites.values()):
             lease.release()
             return False
         record = self.records[key]
-        self.cache.fill(lease, self.objects / record["object"], record, buffers)
+        try:
+            self.cache.fill(lease, self.objects / record["object"], record, buffers)
+        except (ValueError, BufferError):
+            lease.release()
+            raise
         self.resident.setdefault(key, []).append(lease)
         return True
 
@@ -350,7 +392,7 @@ class DurableSamples:
                 (self.objects / previous["object"]).unlink()
                 self._promote()
             else:
-                self._fill(key, self._reserve(key), snap.buffers)
+                self._fill(key, self._reserve(key, rebalance=True), snap.buffers)
             return True
 
     def get(self, key):
@@ -378,7 +420,7 @@ class DurableSamples:
             regions = {}
             for lease in self.resident.get(key, []):
                 regions.update(lease.regions)
-            relative = str((self.objects / rec["object"]).relative_to(self.root))
+            relative = rec["object"] if self.hdd else str((self.objects / rec["object"]).relative_to(self.root))
 
             def hydrate(value):
                 if isinstance(value, dict):
@@ -388,6 +430,8 @@ class DurableSamples:
                             return regions[i]
                         offset, size, _, digest = rec["blocks"][i]
                         meta = dict(disk=relative, offset=offset, size=size, digest=digest)
+                        if self.hdd:
+                            meta.update(owner=self.hdd.server_address, key=key, block=i)
                         return dict(site="disk", session=meta, address=offset, size=size)
                     return {k: hydrate(v) for k, v in value.items()}
                 if isinstance(value, list):
@@ -453,6 +497,9 @@ class DurableSamples:
         return True
 
     def close(self):
+        if self.hdd:
+            self.hdd.shutdown()
+            self.hdd.server_close()
         with self.lock:
             for key in list(self.resident):
                 self._unpin(key)

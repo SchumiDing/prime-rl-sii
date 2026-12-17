@@ -230,6 +230,9 @@ def consume(cfg, directory, generation):
     (ref,) = loader.receiver.receive().samples
     loader.payload_urls = [sample_url(ref)]
     split = verify(pool, loader.payload_urls[0], 0)
+    if cfg.get("offload_local_path"):
+        assert pool.hdd_bytes > 0 and not pool.bytes.get("disk")
+        report(directory / "hdd-read.json", dict(hdd_bytes=pool.hdd_bytes, transport_bytes=dict(pool.bytes)))
     assert set(split) == ({"disk"} if generation == 3 else {"near", "far", "source", "disk"}), split
     if generation:
         loader.fetched_payloads()
@@ -258,6 +261,8 @@ def run_worker(root, role, generation):
     hosts = json.loads((root / "hosts.json").read_text())
     os.environ["PRL_NODE_IP"] = hosts[role]
     cfg = settings(root, hosts, role, generation)
+    if local := os.getenv("PRL_R3_OFFLOAD_LOCAL_PATH"):
+        cfg["offload_local_path"] = local
     key = (root / "secret").read_bytes()
     role_config = directory / f"{role}.json"
     report(role_config, cfg)

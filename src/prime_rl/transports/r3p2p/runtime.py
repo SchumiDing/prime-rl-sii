@@ -28,7 +28,7 @@ from .transport import Pool, Publisher, Region, blocks, relay, select
 
 def config():
     cfg = json.loads(Path(os.environ["PRL_R3_CONFIG"]).read_text())
-    for field in ("offload_path", "offload_rank"):
+    for field in ("offload_path", "offload_rank", "offload_local_path", "secret_file"):
         if value := os.getenv("PRL_R3_" + field.upper()):
             cfg[field] = value
     return cfg
@@ -50,6 +50,8 @@ def new_pool(cfg, *, staging=False, publishing=False):
         preallocate_source=(publishing or staging) and cfg.get("preallocate_source", False),
     )
     pool.offload_on_evict = cfg.get("offload_on_evict", False)
+    if cfg.get("offload_local_path") and not cfg.get("offload_path"):
+        raise ValueError("local HDD needs a shared offload_path for metadata")
     if cfg.get("offload_path"):
         if pool.offload_on_evict is not False:
             raise ValueError("durable replay requires offload_on_evict=false")
@@ -57,13 +59,24 @@ def new_pool(cfg, *, staging=False, publishing=False):
         if not path.is_absolute():
             raise ValueError("offload_path must be an absolute, shared run directory")
         pool.offload_path = path.resolve()
-        if publishing and cfg.get("peers"):
+        if cfg.get("secret_file"):
+            pool.disk_secret = Path(cfg["secret_file"]).read_bytes()
+        if cfg.get("offload_local_path") and len(pool.disk_secret) < 32:
+            raise ValueError("local HDD needs a shared 32-byte secret_file")
+        if publishing and (cfg.get("peers") or cfg.get("offload_local_path")):
             pool.staging_bytes = int(cfg.get("offload_staging_mib", min(64, pool.capacity / (4 << 20))) * (1 << 20))
             if not 0 < pool.staging_bytes < pool.capacity:
                 raise ValueError("reserve a positive sender slot smaller than the segment")
     if cfg.get("master"):
         endpoint = cfg["peers"][pool.site] if staging else None
-        pool.master = Client(cfg["master"], secret(cfg), pool.site, pool.capacity - pool.staging_bytes, endpoint)
+        pool.master = Client(
+            cfg["master"],
+            secret(cfg),
+            pool.site,
+            pool.capacity - pool.staging_bytes,
+            endpoint,
+            scratch=pool.staging_bytes,
+        )
     return pool
 
 

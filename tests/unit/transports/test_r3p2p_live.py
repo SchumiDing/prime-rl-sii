@@ -353,7 +353,8 @@ def test_top_p_only_packed_labels_and_full_distribution(tmp_path, monkeypatch, c
 
 
 @pytest.mark.parametrize("codec", ["none", "zstd"])
-def test_durable_replay_after_pool_restart(tmp_path, monkeypatch, codec):
+@pytest.mark.parametrize("local_hdd", [False, True])
+def test_durable_replay_after_pool_restart(tmp_path, monkeypatch, codec, local_hdd):
     from prime_rl.transports.payload import RolloutStore, _descriptor, mark_trained
     from prime_rl.transports.r3p2p.runtime import new_pool
 
@@ -369,6 +370,10 @@ def test_durable_replay_after_pool_restart(tmp_path, monkeypatch, codec):
         offload_on_evict=False,
         restore_workers=2,
     )
+    if local_hdd:
+        secret = tmp_path / "secret"
+        secret.write_bytes(b"r" * 32)
+        cfg.update(offload_local_path=str(tmp_path / "local"), secret_file=str(secret), offload_staging_mib=0.0625)
     path = tmp_path / "pool.json"
     path.write_text(json.dumps(cfg))
     monkeypatch.setenv("PRL_R3_CONFIG", str(path))
@@ -441,7 +446,12 @@ def test_durable_replay_after_pool_restart(tmp_path, monkeypatch, codec):
     try:
         _, manifest = _descriptor(ref)
         assert reader.packed([n], 0, [manifest])[0] == routes.tobytes()
-        assert pool.bytes["disk"] > 0
+        if local_hdd:
+            assert pool.hdd_bytes > 65536 and pool.bytes["disk"] == 0
+            assert store.durable.objects.is_relative_to(tmp_path / "local")
+            assert store.r3.publisher.pool.used <= (1 << 20) - 65536
+        else:
+            assert pool.bytes["disk"] > 0
         mark_trained([url], [], 1, 1, durable=True)
         mark_trained([url], [], 1, 1, durable=True)
         assert store.get("first") is None and store.get("second") == raw
@@ -524,3 +534,65 @@ def test_durable_orchestrator_cursor(tmp_path):
     log.ensure_progress(step, manager.ckpt_dir)
     log.prune(step)
     assert manager.read_state(step) == state
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+def test_hdd_eviction_respects_oldest_and_published_pins(tmp_path, monkeypatch, claimed):
+    from prime_rl.transports.r3p2p.durable import DurableSamples
+    from prime_rl.transports.r3p2p.runtime import Writer, new_pool
+    from prime_rl.transports.r3p2p.transport import Region
+
+    monkeypatch.setenv("PRL_NODE_IP", "127.0.0.1")
+    key = tmp_path / "secret"
+    key.write_bytes(b"d" * 32)
+    cfg = dict(
+        site="src",
+        target="train",
+        cp=1,
+        capacity_mib=1,
+        offload_staging_mib=0.125,
+        links=[dict(src="src", dst="train", latency_ms=0.1, mib_s=10000)],
+        offload_path=str(tmp_path / "shared"),
+        offload_local_path=str(tmp_path / "disk"),
+        offload_read_mib_s=10,
+        secret_file=str(key),
+    )
+    store = DurableSamples(Writer(cfg), cfg)
+    pool = store.cache.publisher.pool
+    reader = new_pool(dict(cfg, site="train"))
+
+    def sample(n):
+        return msgspec.msgpack.encode(SampleBody(bytes(n * 4), bytes(n), bytes(n), bytes(n * 4), bytes(n * 4)))
+
+    def pinned(k):
+        return sum(r["size"] for lease in store.resident.get(k, []) for r in lease.regions.values())
+
+    try:
+        store.put("oldest", sample(32768))
+        store.put("middle", sample(8192))
+        before = store.descriptor("middle") if claimed else None
+        # 336 KiB free. A 392 KiB frame fits after dropping one 56 KiB pin.
+        store.put("new", sample(57344))
+        assert pinned("oldest") == 448 * 1024
+        assert pinned("middle") == (112 if claimed else 56) * 1024
+        assert pinned("new") == (0 if claimed else 392) * 1024
+        assert pool.used == sum(pinned(k) for k in store.records)
+        after = store.descriptor("middle")
+        if claimed:
+            assert before == after
+        else:
+            _, manifest = msgspec.msgpack.decode(after)
+            frames = next(iter(manifest["columns"].values()))["placed"]
+            disk = next(Region(**r) for r in frames if r["site"] == "disk")
+            assert reader.read([disk.slice(3, 19)]) == bytes(19)
+            assert reader.hdd_bytes == 56 * 1024
+            obj = store.objects / store.records["middle"]["object"]
+            with obj.open("r+b") as f:
+                f.seek(disk.address + 40)
+                f.write(b"x")
+            with pytest.raises(ValueError, match="corrupt local HDD"):
+                reader.read([disk.slice(3, 19)])
+    finally:
+        store.close()
+        assert pool.used == 0
+        assert not any(store.cache.call("stats")["used"].values())

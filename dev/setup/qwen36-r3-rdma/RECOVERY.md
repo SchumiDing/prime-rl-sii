@@ -11,7 +11,8 @@ The upstream Store allocator and its eviction policy are unchanged.
 
 Use a private, **run-specific** GPFS directory. Mount it at the same absolute
 path on all writers, readers and relays. Keep the run's output directory on
-persistent storage too. Merge these fields into each role's existing
+persistent storage too. For producer-local HDD, also see
+[the local disk settings](#producer-local-hdd). Merge these fields into each role's existing
 `PRL_R3_CONFIG` JSON, retaining its own site, links, CP layout, peers and master.
 
 ```json
@@ -72,7 +73,7 @@ a coordinated restart of the registered pools. There is no live lease migration.
 
 Unshipped samples can be explicitly discarded before their first descriptor.
 A failed read withholds the ACK. A duplicate notification for the same step
-is safe. A conflicting step is rejected. The disk copy survives process exit
+is safe. A conflicting step is rejected. On persistent storage the disk copy survives process exit
 even if no shutdown hook runs. One immutable object holds all encoded frames
 of a sample, including top-p, R3, training columns and trace tensors. The
 index holds offsets and SHA-256 digests. A reader verifies the full disk
@@ -87,18 +88,18 @@ requires the framework's rollout checkpoint support where available.
 
 ## Segment placement
 
-Each producer admits the oldest outstanding samples first. The master
+Each producer protects its oldest pending sample. The master
 accounts for segment and site limits across producers. There is no global
 ordering across independent producer queues. A publisher reserves a bounded
 sender slot for relay pulls. Each frame can live at the source, on one
-eligible relay, or solely on GPFS. A remotely staged frame consumes no
-permanent source slot. The controller filters out segments without room
-before comparing predicted completion times.
+eligible relay, or solely on disk. A remotely staged frame consumes no
+permanent source slot. The controller checks remote capacity and prices
+any pins that would need to be dropped to make room at the producer.
 
 For a frame of size B, the disk estimate is the configured latency plus
 B divided by the configured read rate. A resident option pays for the
 writer-to-segment and segment-to-consumer transfers, including queued link
-time. Local legs cost zero. The synchronous disk write is common to all
+time. Same-site network legs cost zero. The synchronous disk write is common to all
 choices. Configure the estimates using local measurements. Disk capacity is
 treated as unbounded in the planner. A real write or sync failure cannot
 complete publication. Reserve enough sender space for the largest frame
@@ -109,6 +110,77 @@ the saved order and rebuilds independent registrations in parallel. A
 trained sample awaiting checkpoint commit remains disk-only. Retained URLs
 resolve through a persistent rank mapping to the new HTTP server. No
 process address is reused as a recovery pointer.
+
+### Producer-local HDD
+
+For a producer with a persistent private disk, keep the shared
+`offload_path` for the rank index, endpoint aliases, ownership lock and
+commit watermark. Add these fields to the JSON above. The producer uses
+`offload_local_path` for encoded objects. The trainer only needs the shared
+metadata and the same secret. Use a private, randomly generated per-run
+secret of at least 32 bytes on every participating host.
+
+```json
+{
+  "offload_local_path": "/mnt/hdd/rl-17",
+  "secret_file": "/gpfs/experiments/rl-17/mooncake.key",
+  "offload_staging_mib": 32,
+  "offload_read_mib_s": 120,
+  "offload_latency_ms": 8
+}
+```
+
+The environment overrides are `PRL_R3_OFFLOAD_LOCAL_PATH` and
+`PRL_R3_SECRET_FILE`. With the smoke launcher's generated configuration,
+set both offload paths on both roles. The launcher provisions a private
+key by default. Standalone configurations must supply their own secret.
+Configure a directed link from the producer to each consumer site. A
+trained sample can need that direct path after every RAM copy is gone.
+
+On restart, reattach the original disk to its producer rank. A missing
+object stops recovery. Shared metadata alone cannot recover a lost disk.
+Keep the default shared GPFS mode when a replacement host may lose access
+to the original disk. Do not toggle storage modes within a run.
+
+The producer verifies requests against the published object generation
+and frame index. The trainer pulls the encoded frame with Mooncake and
+checks SHA-256 even for partial reads. Disk pulls and relay sends share
+a sender slot, deducted from both segment and site capacity. Oversized
+HDD frames cross the link in pieces. A pin survives an ambiguous transfer
+until the process is replaced.
+
+### When freeing memory is worthwhile
+
+For each incoming frame, the master compares the following estimates.
+
+| Placement | Estimated cost |
+| --- | --- |
+| Free local RAM | Transfer from the producer to the trainer |
+| Remote RAM | Transfer to an eligible relay, then from that relay to the trainer |
+| Local HDD only | Queued HDD read, then transfer from producer to trainer |
+| Shared GPFS only | Read by the trainer |
+| Reclaim local RAM | Local placement plus the sum of the displaced frames' extra read time |
+
+The extra time for a victim is the positive part of its disk-read delivery
+time minus its delivery time from RAM. Every candidate already has a synced
+copy. Dropping a pin adds no HDD write. Disk space is unlimited in the
+model. Disk service time uses configured latency and encoded bytes divided
+by bandwidth. Local HDD reads queue within a placement request. The model
+does not measure live disk queues or seek locality.
+
+Only the owning producer offers unclaimed local frames. It protects the
+oldest live sample and every published descriptor. The master sorts up to
+4,096 offered frames by added read time per byte and tries to cover the
+shortfall. Reclamation requires a strict cost improvement. On a tie it
+retains existing pins. This is a bounded greedy policy. Recovery and
+promotion fill available slots in sample order without further displacement.
+The controller updates old and new reservations under the same lock.
+
+In the [placement tests](../../../tests/unit/transports/test_r3p2p_master.py),
+a 512 KiB arrival would displace 256 KiB from a 1 MiB segment. For a
+100 MiB/s HDD with 1 ms latency and 10,000 MiB/s links, a 2 ms first hop
+selects the relay. With a 30 ms first hop the old frame moves to disk-only
+and the new one stays local. These are deterministic cost inputs.
 
 ## Four-host CPU reproduction
 
@@ -144,6 +216,19 @@ slices and training columns. Notifications use the production DataLoader
 methods with simulated optimizer and checkpoint boundaries. This is a
 recovery correctness test. The timings exclude Python imports, master
 startup, trainer computation and model checkpoint I/O.
+
+For the [four-host local disk run](recovery-local-hdd.json), also set
+`PRL_R3_OFFLOAD_LOCAL_PATH` to a fresh node-local directory on all roles
+before launching the same benchmark. Only the producer stores payloads
+there. The experiment used the development host's local filesystem and
+modeled HDD parameters of 20 MiB/s and 12 ms. It verifies data integrity
+and placement. The timings do not measure physical spinning-disk speed.
+
+The first sample had 5 source, 2 near, 2 far and 7 disk-only R3 frames.
+Across all replay fields 3,441,517 of 6,366,419 bytes came from the local
+disk through Mooncake. After the ACK and before checkpoint commit, all
+16 R3 frames and all 6,366,419 bytes came from the producer's disk. The
+HDD counter is a subset of network traffic. Do not add it to source bytes.
 
 ## Training recovery on two four-GPU hosts
 
