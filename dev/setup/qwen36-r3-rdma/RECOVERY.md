@@ -144,3 +144,85 @@ slices and training columns. Notifications use the production DataLoader
 methods with simulated optimizer and checkpoint boundaries. This is a
 recovery correctness test. The timings exclude Python imports, master
 startup, trainer computation and model checkpoint I/O.
+
+## Training recovery on two four-GPU hosts
+
+[The GPU run](training/recovery_gpu.py) used two different hosts with four
+H100 80 GB GPUs each. One producer on rank 0 published three synthetic
+32,768-token samples through StoreWriter. Rank 4 hosted the relay. Eight
+trainer ranks used the prepared DataLoader, its prefetcher and the retained
+batch log. CP8 selected two of the 16 equal R3 frames per rank. The 4 MiB
+source reserved 1 MiB for staging and the relay had 2 MiB. Each sample
+spanned source RAM, remote RAM and GPFS. The writer persisted all frames
+before exposing a sample, including the RAM-resident frames.
+
+The loss consumes 40 layers of top-8 expert IDs through an embedding bag,
+BF16 encoder states, ragged top-p support (8–24 candidates), candidate
+logits and rollout training columns. A compact FSDP2 network and the
+Prime-RL LM head compute a clipped policy loss and an auxiliary loss.
+AdamW updates the network. PyTorch Distributed Checkpoint (DCP) saves
+and restores both model and optimizer shards.
+
+| Phase | Training and recovery boundary | Step 2 R3 frames in source / relay / GPFS only | Pending samples at exit |
+|---|---|---|---|
+| 0 | Continuous steps 1–3, checkpoints at 1 and 3 | 4 / 3 / 9 | None |
+| 1 | Save step 1, fetch step 2, exit before backward | 4 / 3 / 9 | 2 and 3 |
+| 2 | Restore step 1, train and ACK step 2, exit before saving it | 4 / 3 / 9 | 2 and 3 |
+| 3 | Restore step 1 again, replay step 2, train and commit step 3 | 0 / 0 / 16 | None |
+
+Each phase used fresh processes and a new native Master epoch. Both
+recoveries used the original published step 2 reference. The producer
+also decoded each remaining full sample and checked it against the
+deterministic input. After fetching step 2 the next sample occupied
+the freed memory. After its ACK, step 2 stayed on disk until the step 3
+checkpoint covered it.
+
+[Results](training/recovery-h100.json) show 40/40 rank input comparisons
+and 32/32 rank model and AdamW comparisons matched the control byte for
+byte. These are five fetches and four updates across eight ranks. The
+maximum absolute loss difference was zero. The reader counted 19,428,343
+encoded bytes across all fields and ranks for step 2 in both placements.
+The final watermark was 3 in both branches. Sample objects, index entries,
+retained batches and charged segment bytes were all zero. Each published
+digest hashes the eight binary SHA-256 digests in rank order.
+
+Producer initialization took 107.2 ms after the fetch and 91.3 ms after
+the ACK. These single observations exclude Master startup, DCP loading,
+interpreter startup and the verification reads. Process exits occur at
+controlled boundaries. This checks recovery correctness on synthetic
+inputs with real updates. Full Qwen training, orchestrator restart, power
+loss and RDMA recovery remain untested. The hosts could not establish an
+RDMA connection, so Mooncake and inter-host NCCL used TCP. The test
+runtime omitted eager model registry imports because the image's optional
+FlashAttention 4 and CUTLASS versions were incompatible. The test uses
+no attention layers.
+
+### Reproduce the GPU run
+
+Use a fresh private shared directory for `ROOT` and the prepared runtime
+on both hosts. Set `NODE` to 0 or 1, `LEADER` to host 0's reachable address,
+`PRL_NODE_IP` to the local reachable address and `EXPERIMENT` to this
+directory. Set `MC_MASTER_HOME` to a bundle containing the
+[patched mooncake_master](master/README.md) at its root and the matching
+shared libraries and embedded Python standard library under `lib/`.
+Use a compatible training environment on both hosts. Run the following
+loop concurrently, once per host. Keep the same `ROOT` across phases.
+
+```bash
+set -eu
+umask 077
+cd "$PREPARED_RUNTIME"
+export PYTHONPATH="$PWD/src:$PWD/packages/prime-rl-configs/src:${PYTHONPATH:-}"
+export MC_FORCE_TCP=1 NCCL_IB_DISABLE=1 NCCL_NET=Socket CUDA_DEVICE_MAX_CONNECTIONS=1
+for phase in 0 1 2 3; do
+  uv run --no-sync torchrun --nnodes=2 --nproc-per-node=4 --node-rank="$NODE" \
+    --master-addr="$LEADER" --master-port=$((23080 + phase)) --max-restarts=0 \
+    "$EXPERIMENT/training/recovery_gpu.py" "$ROOT" "$phase" --port $((24790 + 6 * phase))
+done
+```
+
+After both loops exit successfully, run the verifier on either host.
+
+```bash
+uv run --no-sync python "$EXPERIMENT/training/summarize_recovery.py" "$ROOT"
+```
