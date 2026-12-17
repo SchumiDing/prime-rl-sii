@@ -102,6 +102,15 @@ if [[ -z ${PRL_R3_CONFIG:-} ]]; then
 EOF
 fi
 test -r "$PRL_R3_CONFIG"
+retention_args=()
+offload_path=$(uv run --no-sync python -c 'from prime_rl.transports.r3p2p.runtime import config; print(config().get("offload_path") or "")')
+if [[ -n $offload_path ]]; then
+    export PRL_R3_OFFLOAD_PATH="$offload_path"
+    interval=${PRL_R3_CHECKPOINT_INTERVAL:-5}
+    [[ $interval =~ ^[1-9][0-9]*$ ]] || { echo "Invalid durable checkpoint interval" >&2; exit 2; }
+    printf '[rollout_transport]\nretain = true\n[ckpt]\ninterval = %s\n' "$interval" > "$PRL_LOCAL_DIR/retain.toml"
+    retention_args=(@ "$PRL_LOCAL_DIR/retain.toml")
+fi
 setsid uv run --no-sync python "$PRL_EXPERIMENT_DIR/mooncake_sync.py" "$sync_role" &
 relay=$!
 await_file "$state/model-ready"
@@ -109,10 +118,11 @@ if (( role == 1 )); then
     uv run --no-sync python -m prime_rl.entrypoints.rl \
         @ recipes/qwen3.6-35b-a3b/rl.toml @ recipes/qwen3.6-35b-a3b/gpu/h200.toml \
         @ "$PRL_EXPERIMENT_DIR/math-training.toml" @ "$PRL_EXPERIMENT_DIR/sync-80k.toml" \
-        --model.name "$PRL_LOCAL_DIR/model/Qwen/Qwen3.6-35B-A3B" \
+        "${retention_args[@]}" --model.name "$PRL_LOCAL_DIR/model/Qwen/Qwen3.6-35B-A3B" \
         --output-dir "$(dirname "$run_dir")" --run.name "$(basename "$run_dir")" --dry-run
     uv run --no-sync python "$PRL_EXPERIMENT_DIR/render_qz.py" "$state" "$run_dir"
     for directory in broadcasts checkpoints; do
+        if [[ $directory == checkpoints && -n $offload_path ]]; then continue; fi
         if [[ -d "$run_dir/$directory" ]]; then rmdir "$run_dir/$directory"; fi
         ln -s "$PRL_LOCAL_DIR/$directory" "$run_dir/$directory"
     done

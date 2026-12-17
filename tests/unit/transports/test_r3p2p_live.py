@@ -350,3 +350,177 @@ def test_top_p_only_packed_labels_and_full_distribution(tmp_path, monkeypatch, c
         server.http.shutdown()
         server.http.server_close()
     assert not server.r3.publisher.pool.used and not pool.used
+
+
+@pytest.mark.parametrize("codec", ["none", "zstd"])
+def test_durable_replay_after_pool_restart(tmp_path, monkeypatch, codec):
+    from prime_rl.transports.payload import RolloutStore, _descriptor, mark_trained
+    from prime_rl.transports.r3p2p.runtime import new_pool
+
+    cfg = dict(
+        site="writer",
+        target="train",
+        cp=2,
+        capacity_mib=1,
+        compression=codec,
+        links=[dict(src="writer", dst="train", latency_ms=0.1, mib_s=2000)],
+        offload_path=str(tmp_path / "durable"),
+        offload_rank="r0",
+        offload_on_evict=False,
+        restore_workers=2,
+    )
+    path = tmp_path / "pool.json"
+    path.write_text(json.dumps(cfg))
+    monkeypatch.setenv("PRL_R3_CONFIG", str(path))
+    monkeypatch.setenv("PRL_NODE_IP", "127.0.0.1")
+    pool = new_pool(dict(cfg, site="train", capacity_mib=4))
+    n = 8192
+    mask = np.ones(n, np.bool_).tobytes()
+    routes = np.random.default_rng(7).integers(0, 256, (n, 12, 8), dtype=np.uint8)
+    body = SampleBody(
+        bytes(n * 4),
+        mask,
+        mask,
+        bytes(n * 4),
+        bytes(n * 4),
+        routed_experts=RoutedExperts(routes.tobytes(), list(routes.shape), "uint8"),
+    )
+    raw = msgspec.msgpack.encode(body)
+
+    def open_store():
+        return RolloutStore(tmp_path / "store", "127.0.0.1")
+
+    def close_store(store):
+        store.http.shutdown()
+        store.http.server_close()
+        store.durable.close()
+
+    store = open_store()
+    url = store.url
+    ref = url + "/first"
+    try:
+        store.put("first", raw)
+        store.set_advantages("first", np.ones(n, np.float32).tobytes())
+        store.put("second", raw)
+        first, _ = _descriptor(ref)
+        assert first.routed_experts is None
+        store.delete("first")
+        assert store.get("first") is not None
+        count = sum(len(r.regions) for r in store.durable.resident.get("second", []))
+    finally:
+        close_store(store)
+    store = open_store()
+    try:
+        resumed, manifest = _descriptor(ref)
+        reader = Reader(pool, 0, 1)
+        restored = reader.with_fields(resumed, manifest, n)
+        with pytest.raises(ValueError, match="before completed fetch"):
+            store.durable.notify(["first"], 1, 1)
+        assert store.durable.committed == -1
+        assert restored.advantages == np.ones(n, np.float32).tobytes()
+        assert reader.packed([n], 0, [manifest])[0] == routes.tobytes()
+        mark_trained([], [ref], 1, -1, durable=True, fetched=True)
+        store.durable.notify(["first", "first"], 1, -1, True)
+        with pytest.raises(ValueError, match="conflicting fetch"):
+            store.durable.notify(["first"], 2, -1)
+        assert "first" not in store.durable.resident
+        assert sum(len(r.regions) for r in store.durable.resident["second"]) > count
+        store.delete("first")
+        assert store.get("first")
+    finally:
+        close_store(store)
+    store = open_store()
+    try:
+        _descriptor(ref)
+        mark_trained([], [ref], 1, -1, durable=True, fetched=True)
+        mark_trained([], [ref], 1, -1, durable=True)
+        assert store.get("first")
+    finally:
+        close_store(store)
+    store = open_store()
+    try:
+        _, manifest = _descriptor(ref)
+        assert reader.packed([n], 0, [manifest])[0] == routes.tobytes()
+        assert pool.bytes["disk"] > 0
+        mark_trained([url], [], 1, 1, durable=True)
+        mark_trained([url], [], 1, 1, durable=True)
+        assert store.get("first") is None and store.get("second") == raw
+        rec = store.durable.records["second"]
+        with (store.durable.objects / rec["object"]).open("r+b") as f:
+            byte = f.read(1)[0]
+            f.seek(0)
+            f.write(bytes([byte ^ 1]))
+        with pytest.raises(ValueError, match="corrupt"):
+            store.get("second")
+    finally:
+        close_store(store)
+
+
+def test_recover_published_batches_only(tmp_path):
+    from prime_rl.configs.shared import ZMQTransportConfig
+    from prime_rl.transports.batch import BatchReceiver
+    from prime_rl.transports.batch.log import BatchLog
+    from prime_rl.utils.pathing import clean_future_steps, get_step_path
+
+    log = BatchLog(tmp_path)
+    sample = SampleRef(
+        url="http://old:100", id="a", num_tokens=1, env_name="env", trace_id="t", branch_index=0, temperature=1.0
+    )
+    batch = StepBatch(samples=[sample], trained_version=1, min_version=1)
+    log.write(2, msgspec.msgpack.encode(batch))
+    (log.path(2).parent / "progress.pt").write_bytes(b"cursor")
+    log.publish(2)
+    log.write(3, b"interrupted")
+    clean_future_steps(tmp_path, 1, keep_batches=True)
+    assert log.replay_head(1) == 2
+    transport = ZMQTransportConfig(host="127.0.0.1", port=20998, retain=True)
+    receiver = BatchReceiver(tmp_path, 0, 1, current_step=2, transport=transport)
+    try:
+        assert receiver.poll() and receiver.published
+        receiver.wait()
+        assert receiver.receive() == batch
+        assert receiver.current_step == 3
+    finally:
+        receiver.close()
+    ckpt = tmp_path / "checkpoints"
+    log.ensure_progress(2, ckpt)
+    saved = get_step_path(ckpt, 2) / "orchestrator" / "progress.pt"
+    assert saved.read_bytes() == b"cursor"
+    saved.write_bytes(b"newer")
+    log.ensure_progress(2, ckpt)
+    assert saved.read_bytes() == b"newer"
+    log.publish(3)
+    with pytest.raises(RuntimeError, match="Incomplete durable"):
+        log.replay_head(1)
+    log.prune(2)
+    assert not log.path(2).exists()
+
+
+def test_durable_orchestrator_cursor(tmp_path):
+    import random
+
+    from prime_rl.orchestrator.ckpt import CheckpointManager, Progress, TrainSource, replay_state, write_state
+    from prime_rl.transports.batch.log import BatchLog
+
+    source = TrainSource.__new__(TrainSource)
+    source.rng = random.Random(32)
+    source.curricula, source.reopened = {}, []
+    source.open_groups = {"group1": ("math", "task", 8)}
+    state = replay_state(Progress(step=2, total_tokens=65536), source, {}, ["group1"])
+    assert "group1" in source.open_groups and not state["train_source"]["open_groups"]
+    log = BatchLog(tmp_path)
+    write_state(state, log.path(2).parent)
+    log.write(2, b"step")
+    assert log.replay_head(1) == 1
+    log.publish(2)
+    manager = CheckpointManager(tmp_path, SimpleNamespace(rollouts=False))
+    step = log.replay_head(1)
+    source.close_groups(["group1"])
+    progress = Progress()
+    rng = source.rng.random()
+    manager.load(progress, source, step, log.path(step).parent)
+    assert progress.step == 2 and progress.total_tokens == 65536
+    assert source.rng.random() == rng and not source.reopened
+    log.ensure_progress(step, manager.ckpt_dir)
+    log.prune(step)
+    assert manager.read_state(step) == state

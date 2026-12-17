@@ -287,3 +287,31 @@ def test_master_top_p_candidates_and_r3_rollback(master, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_durable_capacity_and_disk_cost():
+    placement = Placement([Link("src", "train", 1, 1000), Link("src", "far", 3, 1000), Link("far", "train", 4, 1000)])
+    endpoint = ["localhost", 1234]
+    epoch = placement.dispatch("register", "src", site="src", capacity=4)
+    placement.dispatch("register", "other", site="far", capacity=4, relay=endpoint)
+
+    def fill(ms):
+        return placement.dispatch(
+            "cache",
+            "src",
+            epoch,
+            blocks=[[4, "train"]] * 3,
+            peers={"far": endpoint},
+            scratch=4,
+            disk_latency_ms=ms,
+            disk_mib_s=10,
+        )
+
+    ticket, sites = fill(5)
+    assert sites == ["src", None, None]
+    second, sites = fill(20)
+    assert sites == ["far", None, None]
+    assert placement.dispatch("stats", "src", epoch)["occupied"] == {"src": 4, "far": 4}
+    for token in (ticket, second):
+        placement.dispatch("release", "src", epoch, ticket=token)
+    assert not any(placement.dispatch("stats", "src", epoch)["used"].values())

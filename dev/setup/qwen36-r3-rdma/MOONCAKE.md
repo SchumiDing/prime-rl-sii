@@ -1,5 +1,7 @@
 # Mooncake R3 over P2P
 
+See [durable replay](RECOVERY.md) for GPFS-backed frames, checkpoint recovery and the four-host CPU test.
+
 See [three-host H200 measurements and reproduction](training/README.md) for the FSDP replay and weight broadcast tests.
 
 [CPU measurement receipts](cpu-results.json) include per-mode timings, R3 byte counts, receive-interface counters and write latencies. The `processes` and `cp32` sections use independent rank processes. The `threaded` section shares one interpreter. The `overlap` section measures concurrent publication and consumption.

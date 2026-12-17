@@ -1,0 +1,160 @@
+{
+  "kind": "CPU replay correctness, simulated optimizer and checkpoint boundaries",
+  "date_utc": "2026-12-17",
+  "runtime_tree": "b809fd3d9e890084f81426b45a9167d5de96fd05",
+  "hosts": 4,
+  "transport": "Mooncake 0.3.10.post2, TCP, patched native master",
+  "backing": "GPFS HDD",
+  "samples": 3,
+  "tokens_per_sample": 65536,
+  "cp": 4,
+  "pp": 2,
+  "logical_readers": 8,
+  "compression": "zstd",
+  "source_mib": 2,
+  "sender_slot_mib": 0.5,
+  "relay_limits_bytes": {
+    "near": 700000,
+    "far": 700000
+  },
+  "restore_workers": 3,
+  "metric": "RolloutStore constructor wall seconds on producer, excluding imports and master startup",
+  "runs": [
+    {
+      "generations": [
+        {
+          "generation": 0,
+          "recovery_s": 0.241,
+          "pending": 3,
+          "start": "initial publish",
+          "first_sample_r3_frames": {
+            "near": 2,
+            "far": 2,
+            "source": 5,
+            "disk": 7
+          }
+        },
+        {
+          "generation": 1,
+          "recovery_s": 0.2284,
+          "pending": 3,
+          "start": "before fetch acknowledgement",
+          "first_sample_r3_frames": {
+            "near": 2,
+            "far": 2,
+            "source": 5,
+            "disk": 7
+          }
+        },
+        {
+          "generation": 2,
+          "recovery_s": 0.1386,
+          "pending": 3,
+          "start": "after fetch, before trainer ACK",
+          "first_sample_r3_frames": {
+            "near": 2,
+            "far": 2,
+            "source": 5,
+            "disk": 7
+          }
+        },
+        {
+          "generation": 3,
+          "recovery_s": 0.1395,
+          "pending": 0,
+          "start": "after trainer ACK, before checkpoint",
+          "first_sample_r3_frames": {
+            "disk": 16
+          }
+        }
+      ],
+      "distinct_master_epochs": 4,
+      "promoted_r3_frames": [
+        {
+          "near": 2,
+          "far": 2,
+          "source": 5,
+          "disk": 7
+        },
+        {
+          "near": 2,
+          "far": 2,
+          "source": 5,
+          "disk": 7
+        }
+      ],
+      "remaining_objects": 0,
+      "remaining_index_entries": 0,
+      "charged_bytes_after_commit": 0,
+      "version": "before parallel index scan"
+    },
+    {
+      "generations": [
+        {
+          "generation": 0,
+          "recovery_s": 0.0488,
+          "pending": 3,
+          "start": "initial publish",
+          "first_sample_r3_frames": {
+            "near": 2,
+            "far": 2,
+            "source": 5,
+            "disk": 7
+          }
+        },
+        {
+          "generation": 1,
+          "recovery_s": 0.1041,
+          "pending": 3,
+          "start": "before fetch acknowledgement",
+          "first_sample_r3_frames": {
+            "near": 2,
+            "far": 2,
+            "source": 5,
+            "disk": 7
+          }
+        },
+        {
+          "generation": 2,
+          "recovery_s": 0.1231,
+          "pending": 3,
+          "start": "after fetch, before trainer ACK",
+          "first_sample_r3_frames": {
+            "near": 2,
+            "far": 2,
+            "source": 5,
+            "disk": 7
+          }
+        },
+        {
+          "generation": 3,
+          "recovery_s": 0.1122,
+          "pending": 0,
+          "start": "after trainer ACK, before checkpoint",
+          "first_sample_r3_frames": {
+            "disk": 16
+          }
+        }
+      ],
+      "distinct_master_epochs": 4,
+      "promoted_r3_frames": [
+        {
+          "near": 2,
+          "far": 2,
+          "source": 5,
+          "disk": 7
+        },
+        {
+          "near": 2,
+          "far": 2,
+          "source": 5,
+          "disk": 7
+        }
+      ],
+      "remaining_objects": 0,
+      "remaining_index_entries": 0,
+      "charged_bytes_after_commit": 0,
+      "version": "final"
+    }
+  ]
+}

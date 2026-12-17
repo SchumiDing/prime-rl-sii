@@ -68,6 +68,45 @@ class Placement:
             paths.append(path)
         return paths
 
+    def _cache(self, pool, charges, blocks, peers, scratch, disk_mib_s, disk_latency_ms):
+        """One resident copy per durable frame. The synchronous GPFS write is common to every choice."""
+        if disk_mib_s <= 0 or disk_latency_ms < 0 or scratch < 0:
+            raise ValueError("invalid disk or staging costs")
+        src = self.pools[pool][0]
+        candidates = {src: pool}
+        for site, (owner, address) in self.relays.items():
+            if site != src and peers.get(site) == address:
+                candidates[site] = owner
+        paths = []
+        for size, dst in blocks:
+            if type(size) is not int or size <= 0:
+                raise ValueError("invalid frame size")
+            now = time.monotonic()
+            best = now + disk_latency_ms / 1000 + size / (disk_mib_s * 2**20)
+            chosen = None
+            reservations = {}
+            for site, owner in candidates.items():
+                remote = owner != pool
+                if self._free(owner) < size or (remote and size > scratch):
+                    continue
+                # Only actual TE transfers count. A relay pulls from the writer and serves the consumer.
+                eta, proposed = now, {}
+                for a, b in ((src, site), (site, dst)):
+                    if a == b:
+                        continue
+                    link = self.router.edges.get(a, {}).get(b)
+                    if link is None:
+                        break
+                    proposed[a, b], eta = link.finish(eta, self.router.available.get((a, b), now), size)
+                else:
+                    if eta < best:
+                        chosen, best, reservations = site, eta, proposed
+            if chosen is not None:
+                self._charge(charges, candidates[chosen], size)
+                self.router.available.update(reservations)
+            paths.append(chosen)
+        return paths
+
     def _read(self, pool, charges, ranges):
         dst = self.pools[pool][0]
         choices = []
@@ -130,7 +169,7 @@ class Placement:
                 if charges is not None:
                     self._refund(charges)
                 return None
-            planner = {"write": self._write, "read": self._read, "broadcast": self._broadcast}[op]
+            planner = {"cache": self._cache, "write": self._write, "read": self._read, "broadcast": self._broadcast}[op]
             # One transaction per batch, including the virtual link queues.
             available = self.router.available.copy()
             charges = Counter()

@@ -15,7 +15,10 @@ context = int(os.environ.get("PRL_EXPECTED_CONTEXT", "32768"))
 assert trainer["model"]["name"] == inference["vllm"]["model"] == orchestrator["model"]["name"] == local_model
 assert trainer["max_steps"] == orchestrator["max_steps"] == steps
 assert trainer["enable_router_replay"] and inference["vllm"]["enable_return_routed_experts"]
-assert trainer["rollout_transport"]["retain"] is False and orchestrator["rollout_transport"]["retain"] is False
+durable = bool(os.getenv("PRL_R3_OFFLOAD_PATH"))
+assert trainer["rollout_transport"]["retain"] == orchestrator["rollout_transport"]["retain"] == durable
+if durable:
+    assert trainer["ckpt"]["interval"] > 0
 assert orchestrator["train"]["sampling"]["max_completion_tokens"] == completion
 assert trainer["model"]["seq_len"] == inference["vllm"]["max_model_len"] == context
 assert trainer["optim"]["type"] == "muon" and orchestrator["train"]["algo"]["type"] == "grpo"
