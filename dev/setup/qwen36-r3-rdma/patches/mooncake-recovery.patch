@@ -1,0 +1,599 @@
+diff --git a/src/prime_rl/entrypoints/env_worker_pool.py b/src/prime_rl/entrypoints/env_worker_pool.py
+index 3fe93d01..04397eb2 100644
+--- a/src/prime_rl/entrypoints/env_worker_pool.py
++++ b/src/prime_rl/entrypoints/env_worker_pool.py
+@@ -56,6 +56,18 @@ def start_sample_server(config: EnvWorkerPoolConfig, store_dir: Path | None) ->
+     """Spawn the replica's sample server, which holds its sample store (on disk under
+     ``store_dir``, else in memory) and scores the samples its env workers keep. Returns the
+     process, the pipe end whose closing stops it, the store's URL and the worker's address."""
++    timeout = SAMPLE_SERVER_STARTUP_TIMEOUT_S
++    if store_dir is not None and os.getenv("PRL_R3_CONFIG"):
++        from prime_rl.transports.r3p2p.runtime import config as r3_config
++
++        cfg = r3_config()
++        if cfg.get("offload_path"):
++            timeout = int(cfg.get("restore_timeout_s", 1800))
++            if timeout < 1:
++                raise ValueError("restore_timeout_s must be positive")
++            if "offload_rank" not in cfg and config.address_file:
++                # The launcher names this file by source and replica, independently of IP and PID.
++                os.environ["PRL_R3_OFFLOAD_RANK"] = config.address_file.stem
+     context = mp.get_context("spawn")
+     death_read, death_write = context.Pipe(duplex=False)
+     ready_read, ready_write = context.Pipe(duplex=False)
+@@ -74,10 +86,10 @@ def start_sample_server(config: EnvWorkerPoolConfig, store_dir: Path | None) ->
+     process.start()
+     death_read.close()
+     ready_write.close()
+-    if not ready_read.poll(SAMPLE_SERVER_STARTUP_TIMEOUT_S):
++    if not ready_read.poll(timeout):
+         process.terminate()
+         stop_sample_server(process)
+-        raise TimeoutError(f"The sample server did not start within {SAMPLE_SERVER_STARTUP_TIMEOUT_S}s")
++        raise TimeoutError(f"The sample server did not start within {timeout}s")
+     try:
+         store_url, address = ready_read.recv()
+     except EOFError:  # it exited without reporting ready
+diff --git a/src/prime_rl/entrypoints/rl.py b/src/prime_rl/entrypoints/rl.py
+index 471627ed..3e72886e 100644
+--- a/src/prime_rl/entrypoints/rl.py
++++ b/src/prime_rl/entrypoints/rl.py
+@@ -20,6 +20,7 @@ from prime_rl.entrypoints.inference import (
+     write_pd_configs,
+ )
+ from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
++from prime_rl.transports.batch.log import durable_replay
+ from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
+ from prime_rl.utils.config import check_mode, cli, dump_resolved_config, dump_rl_components
+ from prime_rl.utils.logger import get_logger, setup_logger
+@@ -612,7 +613,15 @@ def rl(config: RLConfig):
+                 ckpt_base = ckpt_output_dir if ckpt_output_dir is not None else config.run_dir
+                 resume_step = resolve_latest_ckpt_step(get_ckpt_dir(ckpt_base), get_ckpt_dir(ckpt_base))
+
+-    if resume_step is not None:
++    if (
++        config.resume is not None
++        and config.resume.dir is None
++        and config.trainer.rollout_transport.retain
++        and durable_replay()
++    ):
++        # The trainer consumes published batches from the log. The sender resumes after them.
++        clean_future_steps(config.run_dir, resume_step or 0, keep_batches=True)
++    elif resume_step is not None:
+         get_logger().info(f"Resuming from step {resume_step}, cleaning future rollouts and broadcasts")
+         clean_future_steps(config.run_dir, resume_step)
+     else:
+diff --git a/src/prime_rl/orchestrator/ckpt.py b/src/prime_rl/orchestrator/ckpt.py
+index 8adc6c34..50c7e45a 100644
+--- a/src/prime_rl/orchestrator/ckpt.py
++++ b/src/prime_rl/orchestrator/ckpt.py
+@@ -213,6 +213,14 @@ def write_state(state: dict, ckpt_path: Path) -> None:
+         raise
+
+
++def replay_state(progress: Progress, train_source: TrainSource, config_state: dict, shipped: list[str]) -> dict:
++    """Capture the post-shipment cursor without changing live groups while the sender waits."""
++    source = copy.copy(train_source)
++    source.open_groups = dict(train_source.open_groups)
++    source.close_groups(shipped)
++    return build_state(progress, source, config_state)
++
++
+ def build_state(progress: Progress, train_source: TrainSource, config_state: dict) -> dict:
+     """A snapshot of the orchestrator's checkpointed state, independent of later changes.
+     ``config_state`` holds the launch config (``base``), the config that applies from the
+diff --git a/src/prime_rl/orchestrator/orchestrator.py b/src/prime_rl/orchestrator/orchestrator.py
+index 3bbf4850..c967b4ae 100644
+--- a/src/prime_rl/orchestrator/orchestrator.py
++++ b/src/prime_rl/orchestrator/orchestrator.py
+@@ -58,9 +58,11 @@ from prime_rl.orchestrator.ckpt import (
+     is_train_result,
+     owned_snapshots,
+     persist_open_work,
++    replay_state,
+     result_env_name,
+     setup_ckpt_manager,
+     wait_for_writer,
++    write_state,
+ )
+ from prime_rl.orchestrator.clients import AdminPlane, InferenceClient, setup_admin_plane
+ from prime_rl.orchestrator.concurrency import ConcurrencyController
+@@ -89,18 +91,19 @@ from prime_rl.orchestrator.types import (
+ from prime_rl.orchestrator.utils import (
+     episode_group_id,
+     eval_work,
+-    train_work,
+     intercept_vf_logging,
+     max_rollout_staleness,
+     min_fresh_version,
+     release_and_trim,
+     rollout_staleness,
+     set_default_executor,
++    train_work,
+     trim_process_memory,
+ )
+ from prime_rl.orchestrator.watcher import WeightWatcher
+ from prime_rl.trainer.model import setup_tokenizer
+ from prime_rl.transports.batch import BatchSender, StepBatch
++from prime_rl.transports.batch.log import durable_replay
+ from prime_rl.transports.weights import WeightReceiver, setup_weight_receiver
+ from prime_rl.utils.async_utils import EventLoopLagMonitor, EventLoopLagStats, safe_cancel
+ from prime_rl.utils.config import dump_resolved_config
+@@ -327,6 +330,12 @@ class Orchestrator:
+         # Transports are local setup — initialize them before the env and inference waits.
+         get_logger().info(f"Initializing batch sender ({config.rollout_transport})")
+         self.sender = BatchSender(config.output_dir, self.progress.step, config.rollout_transport)
++        self.durable = config.rollout_transport.retain and durable_replay()
++        # A published step has a matching curriculum snapshot, even if the orchestrator died
++        # before its usual checkpoint. Inference still syncs to the trainer's startup version.
++        replay = self.resume_step or 0
++        if self.durable and config.resume is not None and config.resume.dir is None:
++            replay = self.sender.log.replay_head(replay)
+
+         # Wait phase: envs, then inference, then the trainer's startup broadcast —
+         # the last things before the main loop starts.
+@@ -349,7 +358,11 @@ class Orchestrator:
+             await self.sweep_snapshots()
+         self.train_source = TrainSource(self.train_envs)
+         open_work = None
+-        if self.resume_step is not None:
++        if replay > (self.resume_step or 0):
++            self.ckpt_manager.load(self.progress, self.train_source, replay, self.sender.log.path(replay).parent)
++            self.sender.current_step = self.progress.step = replay + 1
++            get_logger().info(f"Trainer will replay retained batches through step {replay}")
++        elif self.resume_step is not None:
+             open_work = self.ckpt_manager.load(
+                 self.progress, self.train_source, step=self.resume_step, path=resume_path(self.config)
+             )
+@@ -482,6 +495,10 @@ class Orchestrator:
+         get_logger().info(f"Syncing inference to the trainer's startup broadcast (v{sync_version})")
+         t0 = time.perf_counter()
+         await self.watcher.sync_startup(sync_version, timeout=config.weight_broadcast.timeout)
++        if replay > sync_version:
++            if config.max_steps is not None and replay >= config.max_steps:
++                self.step_loop.phase = Phase.FINISHING
++            self.update_dispatch_gate()
+         get_logger().debug(f"Synced inference to policy v{sync_version} in {format_time(time.perf_counter() - t0)}")
+
+     async def start(self) -> None:
+@@ -817,6 +834,14 @@ class Orchestrator:
+                 min_version=min_fresh_version(step, config.max_staleness),
+             )
+
++            if self.durable:
++                shipped = [episode_group_id(ep) for ep in batch.cohort.episodes]
++                state = replay_state(self.progress, self.train_source, self.config_state(), shipped)
++                directory = self.sender.log.path(step).parent
++                await asyncio.to_thread(write_state, state, directory)
++                with (directory / "progress.pt").open("rb") as f:
++                    os.fsync(f.fileno())
++
+         # Sending blocks until every trainer rank requested the batch, so the wait is the time
+         # the orchestrator spent waiting on the trainer for the next policy. The trainer requests
+         # it only after the orchestrator applied the previous policy, so a rollout checkpoint
+diff --git a/src/prime_rl/trainer/rl/data.py b/src/prime_rl/trainer/rl/data.py
+index 2cf5fd40..c99e9a57 100644
+--- a/src/prime_rl/trainer/rl/data.py
++++ b/src/prime_rl/trainer/rl/data.py
+@@ -321,6 +321,8 @@ class DataLoader:
+     for every data rank and builds this rank's from the samples the env worker pools keep,
+     the next step while the trainer still trains the current one (`StepPrefetcher`)."""
+
++    durable = False
++
+     def __init__(
+         self,
+         output_dir: Path,
+@@ -340,6 +342,9 @@ class DataLoader:
+         self.cp_rank, self.cp_size = cp_rank, cp_size
+         if os.getenv("PRL_R3_CONFIG"):
+             cfg = r3_config()
++            self.durable = bool(cfg.get("offload_path"))
++            if self.durable and not config.retain:
++                raise ValueError("Mooncake offload requires rollout_transport.retain for batch replay")
+             self.reader = Reader(
+                 new_pool(cfg),
+                 cp_rank,
+@@ -448,6 +453,11 @@ class DataLoader:
+             ahead=ahead,
+         )
+
++    def fetched_payloads(self) -> None:
++        # Durable samples may relinquish memory after every rank finished its reads.
++        urls = [url for url in self.payload_urls if not url.startswith("file://")]
++        mark_trained([], urls, self.step, self.receiver.committed, durable=True, fetched=True)
++
+     def release_payloads(self) -> None:
+         """Free the last batch's samples on the env workers. Call once every rank that may
+         read them has fetched them. A retaining run's rollout stores keep them until
+@@ -459,7 +469,7 @@ class DataLoader:
+             for store in stores - self.stores:
+                 require_rollout_store(store)
+             self.stores |= stores
+-            mark_trained(self.stores, urls, self.step, self.receiver.committed)
++            mark_trained(self.stores, urls, self.step, self.receiver.committed, durable=self.durable)
+         else:
+             delete_payloads(self.payload_urls)
+         self.payload_urls = []
+@@ -469,7 +479,7 @@ class DataLoader:
+         next request, and with ``release`` the rollout stores this rank marked now."""
+         self.receiver.committed = step
+         if self.retain and release:
+-            mark_trained(self.stores, [], step, step)
++            mark_trained(self.stores, [], step, step, durable=self.durable)
+             self.stores = set()
+
+     def _micro_batch_to_tensor(self, micro_batch: MicroBatch) -> TensorMicroBatch:
+diff --git a/src/prime_rl/trainer/rl/train.py b/src/prime_rl/trainer/rl/train.py
+index 41673377..c07c9f82 100644
+--- a/src/prime_rl/trainer/rl/train.py
++++ b/src/prime_rl/trainer/rl/train.py
+@@ -773,8 +773,13 @@ def train(config: TrainerConfig):
+             # Every rank has fetched its samples now, so one rank per data rank frees them
+             # (dummy micro batches may reuse another data rank's, hence after the world
+             # all-reduce).
++            if dataloader.durable and bool(failed.any()):
++                raise RuntimeError("incomplete durable replay, withholding trainer ACK")
+             if is_data_master:
+-                dataloader.release_payloads()
++                if dataloader.durable:
++                    dataloader.fetched_payloads()
++                else:
++                    dataloader.release_payloads()
+             # A step where no micro batch's samples could be fetched anywhere is not a
+             # transient failure (unreachable or mismatched env worker pools): stop instead of
+             # training on nothing.
+@@ -862,12 +867,21 @@ def train(config: TrainerConfig):
+         progress.total_tokens += num_tokens
+         progress.total_samples += batch_size
+
++        if not config.data.fake and dataloader.durable:
++            # Include every CP, PP and DP consumer. A failed step must remain replayable.
++            torch.cuda.synchronize()
++            dist.barrier()
++            if is_data_master:
++                dataloader.release_payloads()
++
+         # Checkpoint the step we just finished (model = policy v{progress.step}).
+         is_ckpt_step = bool(config.ckpt and config.ckpt.interval) and progress.step % config.ckpt.interval == 0
+         # The last step is written once after the loop (final ckpt), so skip it here.
+         if (is_ckpt_step or step_action == "checkpoint") and not is_last_step:
+             logger.info(f"Saving checkpoint at step {progress.step}")
+             save_ckpt_start_time = time.perf_counter()
++            if world.is_master and not config.data.fake and dataloader.durable:
++                dataloader.receiver.log.ensure_progress(progress.step, ckpt_dir)
+             ckpt_manager.save(progress.step, model, [optimizer], progress)
+             if step_action == "checkpoint" or config.rollout_transport.retain:
+                 # The action and the release of retained rollouts both need the checkpoint on storage
+@@ -997,6 +1011,8 @@ def train(config: TrainerConfig):
+     # Write final checkpoint
+     if config.ckpt is not None or step_action is not None:
+         logger.info(f"Saving final checkpoint at step {progress.step}")
++        if world.is_master and not config.data.fake and dataloader.durable and progress.step > 0:
++            dataloader.receiver.log.ensure_progress(progress.step, ckpt_dir)
+         ckpt_manager.save(progress.step, model, [optimizer], progress)
+         ckpt_manager.wait()
+         dataloader.commit(progress.step, release=is_data_master)
+diff --git a/src/prime_rl/transports/batch/log.py b/src/prime_rl/transports/batch/log.py
+index ed52e106..abc0590a 100644
+--- a/src/prime_rl/transports/batch/log.py
++++ b/src/prime_rl/transports/batch/log.py
+@@ -1,9 +1,19 @@
++import os
+ import shutil
++import tempfile
+ from pathlib import Path
+
+ from prime_rl.utils.pathing import get_all_ckpt_steps, get_batch_dir, get_step_path
+
+
++def durable_replay():
++    if not os.getenv("PRL_R3_CONFIG"):
++        return False
++    from prime_rl.transports.r3p2p.runtime import config
++
++    return bool(config().get("offload_path"))
++
++
+ class BatchLog:
+     """Shipped steps on disk, one file per step (``<batch_dir>/step_<N>/batch.bin``). A step
+     is written ahead of its delivery and published with it, so every published step is one
+@@ -15,13 +25,56 @@ class BatchLog:
+     def path(self, step: int) -> Path:
+         return get_step_path(self.dir, step) / "batch.bin"
+
++    def replay_head(self, completed: int) -> int:
++        """Only published batches count. A missing step must never advance the curriculum."""
++        for step in get_all_ckpt_steps(self.dir):
++            path = self.path(step)
++            if step <= completed or not path.exists():
++                continue
++            if step != completed + 1 or not (path.parent / "progress.pt").is_file():
++                raise RuntimeError(f"Incomplete durable batch log at step {step}")
++            completed = step
++        return completed
++
++    def ensure_progress(self, step: int, ckpt_dir: Path) -> None:
++        """A trainer checkpoint may win the race with the orchestrator's normal save."""
++        dest = get_step_path(ckpt_dir, step) / "orchestrator"
++        target = dest / "progress.pt"
++        if target.exists():
++            return
++        dest.mkdir(parents=True, exist_ok=True)
++        # Copy across mounts if needed. Never overwrite the orchestrator's richer checkpoint.
++        with tempfile.NamedTemporaryFile(dir=dest) as tmp:
++            with (self.path(step).parent / "progress.pt").open("rb") as src:
++                shutil.copyfileobj(src, tmp)
++            tmp.flush()
++            os.fsync(tmp.fileno())
++            try:
++                os.link(tmp.name, target)
++            except FileExistsError:
++                pass
++            fd = os.open(dest, os.O_DIRECTORY)
++            try:
++                os.fsync(fd)
++            finally:
++                os.close(fd)
++
+     def write(self, step: int, payload: bytes) -> None:
+         get_step_path(self.dir, step).mkdir(parents=True, exist_ok=True)
+-        self.path(step).with_suffix(".bin.tmp").write_bytes(payload)
++        with self.path(step).with_suffix(".bin.tmp").open("wb") as f:
++            f.write(payload)
++            f.flush()
++            os.fsync(f.fileno())
+
+     def publish(self, step: int) -> None:
+         path = self.path(step)
+         path.with_suffix(".bin.tmp").rename(path)
++        for directory in (path.parent, self.dir):
++            fd = os.open(directory, os.O_DIRECTORY)
++            try:
++                os.fsync(fd)
++            finally:
++                os.close(fd)
+
+     def read(self, step: int) -> bytes | None:
+         try:
+diff --git a/src/prime_rl/transports/payload.py b/src/prime_rl/transports/payload.py
+index 0de3467d..e3d8fe83 100644
+--- a/src/prime_rl/transports/payload.py
++++ b/src/prime_rl/transports/payload.py
+@@ -82,6 +82,7 @@ from prime_rl.transports.batch.types import (
+     TrainingSample,
+ )
+ from prime_rl.transports.r3p2p import tensors
++from prime_rl.transports.r3p2p.durable import DurableSamples, atomic, resolve
+ from prime_rl.transports.r3p2p.runtime import Reader, Writer, config, detach
+ from prime_rl.transports.r3p2p.support import inline_support
+ from prime_rl.utils.logger import get_logger
+@@ -363,6 +364,7 @@ class Trained(msgspec.Struct):
+     step: int
+     ids: list[str]
+     committed: int
++    fetched: bool = False
+
+
+ _trained_decoder = msgspec.msgpack.Decoder(Trained)
+@@ -378,10 +380,14 @@ class RolloutStore(PayloadServer):
+     def __init__(self, directory: Path, bind_host: str, url_host: str | None = None):
+         self.directory = directory
+         self.live = directory / "live"
+-        self.live.mkdir(parents=True)
++        self.live.mkdir(parents=True, exist_ok=True)
+         self.steps: dict[str, int] = {}
+         """The step each trained blob went into."""
+         super().__init__(bind_host, url_host)
++        self.durable = None
++        if self.r3 is not None and self.r3.publisher.pool.offload_path:
++            self.durable = DurableSamples(self.r3, config())
++            self.durable.bind(self.url)
+
+     def path(self, key: str) -> Path:
+         if Path(key).name != key:
+@@ -391,12 +397,16 @@ class RolloutStore(PayloadServer):
+         return self.live / key if step is None else self.directory / f"step_{step}" / key
+
+     def get(self, key: str) -> bytes | None:
++        if self.durable:
++            return self.durable.get(key)
+         try:
+             return self.path(key).read_bytes()
+         except FileNotFoundError:
+             return None
+
+     def descriptor(self, key):
++        if self.durable:
++            return self.durable.descriptor(key)
+         # A restart can replay trained files after the first training pass released its pins.
+         with self.lock:
+             if self.r3 is not None and key not in self.registrations:
+@@ -407,6 +417,9 @@ class RolloutStore(PayloadServer):
+             return super().descriptor(key)
+
+     def put(self, key: str, blob: bytes) -> None:
++        if self.durable:
++            self.durable.put(key, blob)
++            return
+         path = self.path(key)
+         tmp = path.with_name(f".{key}.{uuid.uuid4().hex}.tmp")
+         tmp.write_bytes(blob)
+@@ -428,6 +441,8 @@ class RolloutStore(PayloadServer):
+             return blob is not None and self.replace(key, credited_body(blob, values, key))
+
+     def replace(self, key: str, blob: bytes) -> bool:
++        if self.durable:
++            return self.durable.put(key, blob, replace=True)
+         if self.r3 is not None:
+             with self.lock:
+                 path = self.path(key)
+@@ -458,6 +473,8 @@ class RolloutStore(PayloadServer):
+
+     def delete(self, key: str) -> None:
+         """Free a blob that will never ship. A trained blob stays until its step is committed."""
++        if self.durable:
++            return self.durable.discard(key)
+         with self.lock:
+             path = self.path(key)
+             if path.parent == self.live:
+@@ -465,9 +482,19 @@ class RolloutStore(PayloadServer):
+                 super().delete(key)
+
+     def persist_blob(self, key: str, path: Path) -> bool:
++        if self.durable:
++            blob = self.get(key)
++            if blob is None:
++                return False
++            atomic(path, blob)
++            return True
+         return link_or_copy(self.path(key), path)
+
+     def trained(self, trained: Trained) -> bool:
++        if self.durable:
++            return self.durable.notify(trained.ids, trained.step, trained.committed, trained.fetched)
++        if trained.fetched:
++            raise ValueError("trainer requested durable ACK from a volatile store")
+         with self.lock:
+             return self._trained(trained)
+
+@@ -673,6 +700,16 @@ class PayloadHook:
+                 self.server.delete(reference["id"])
+
+
++def _current(store):
++    root = config().get("offload_path") if os.getenv("PRL_R3_CONFIG") else None
++    return resolve(root, store)
++
++
++def _current_sample(url):
++    store, _, key = url.rpartition("/")
++    return f"{_current(store)}/{key}"
++
++
+ def persist_payloads(url: str, directory: Path, keys: list[str]) -> list[str]:
+     """Have the blobs `keys` at `url` written to `directory`, and return the keys
+     written: by the env worker that keeps them, or for a `file://` URL (blobs a
+@@ -682,7 +719,7 @@ def persist_payloads(url: str, directory: Path, keys: list[str]) -> list[str]:
+         directory.mkdir(parents=True, exist_ok=True)
+         return [key for key in keys if is_file_name(key) and link_or_copy(source / key, directory / key)]
+     request = urllib.request.Request(
+-        f"{url}/persist",
++        f"{_current(url)}/persist",
+         data=json.dumps({"dir": str(directory), "ids": keys}).encode(),
+         method="POST",
+         headers={"Content-Type": "application/json"},
+@@ -717,7 +754,7 @@ def _fetch(url: str, attempts: int = 3) -> SampleBody | None:
+     """The body at `url`, or None if it is gone (404) or every attempt failed."""
+     for attempt in range(attempts):
+         try:
+-            with _opener.open(url, timeout=60) as response:
++            with _opener.open(_current_sample(url), timeout=60) as response:
+                 return _decoder.decode(response.read())
+         except urllib.error.HTTPError as error:
+             if error.code == 404:
+@@ -794,7 +831,7 @@ def write_advantages(url: str, values: np.ndarray) -> bool:
+         tmp.write_bytes(credited_body(blob, data, path.name))
+         tmp.replace(path)
+         return True
+-    request = urllib.request.Request(url, data=data, method="PATCH")
++    request = urllib.request.Request(_current_sample(url), data=data, method="PATCH")
+     try:
+         _opener.open(request, timeout=60).close()
+     except urllib.error.HTTPError as error:
+@@ -809,17 +846,36 @@ def write_advantages(url: str, values: np.ndarray) -> bool:
+ def delete_payloads(urls: Iterable[str]) -> None:
+     """Free kept arrays on their env workers, without waiting. Call only once nothing will
+     read them again. Arrays a checkpoint holds (`file://`) stay."""
+-    _releaser.submit(urllib.request.Request(url, method="DELETE") for url in urls if not url.startswith("file://"))
++    _releaser.submit(
++        urllib.request.Request(_current_sample(url), method="DELETE") for url in urls if not url.startswith("file://")
++    )
+
+
+-def mark_trained(stores: Iterable[str], urls: Iterable[str], step: int, committed: int) -> None:
++def mark_trained(
++    stores: Iterable[str], urls: Iterable[str], step: int, committed: int, *, durable=False, fetched=False
++) -> None:
+     """Tell each of the rollout `stores` which of the blobs at `urls` it holds went into
+-    `step`, and that a trainer checkpoint covers every step up to `committed`, without
+-    waiting."""
++    `step`, and that a trainer checkpoint covers every step up to `committed`.
++    Durable fetch and training notifications wait for a persisted reply."""
+     ids: dict[str, list[str]] = {store: [] for store in stores}
+     for url in urls:
+         store, _, key = url.rpartition("/")
+         ids.setdefault(store, []).append(key)
++    if durable:
++        for store, keys in ids.items():
++            data = msgspec.msgpack.encode(Trained(step, keys, committed, fetched))
++            for attempt in range(4):
++                try:
++                    request = urllib.request.Request(_current(store), data=data, method="POST")
++                    with _opener.open(request, timeout=120) as response:
++                        if response.status != 204:
++                            raise RuntimeError("rollout store did not acknowledge trainer")
++                    break
++                except (OSError, urllib.error.URLError):
++                    if attempt == 3:
++                        raise
++                    time.sleep(0.5 * 2**attempt)
++        return
+     _releaser.submit(
+         urllib.request.Request(store, data=msgspec.msgpack.encode(Trained(step, keys, committed)), method="POST")
+         for store, keys in ids.items()
+@@ -829,7 +885,7 @@ def mark_trained(stores: Iterable[str], urls: Iterable[str], step: int, committe
+ def require_rollout_store(url: str) -> None:
+     """Raise unless the env worker pool at `url` retains trained arrays. A pool without a
+     rollout store would neither keep nor free the arrays marked on it."""
+-    request = urllib.request.Request(url, data=msgspec.msgpack.encode(Trained(0, [], -1)), method="POST")
++    request = urllib.request.Request(_current(url), data=msgspec.msgpack.encode(Trained(0, [], -1)), method="POST")
+     try:
+         _opener.open(request, timeout=60).close()
+     except urllib.error.HTTPError as error:
+@@ -982,9 +1038,23 @@ class Materialized:
+
+
+ def _descriptor(url):
+-    request = urllib.request.Request(url, headers={"X-Prime-R3": "1"})
+-    with _opener.open(request, timeout=60) as response:
+-        blob, manifest = msgspec.msgpack.decode(response.read())
++    cfg = config() if os.getenv("PRL_R3_CONFIG") else {}
++    timeout = cfg.get("restore_timeout_s", 1800) if cfg.get("offload_path") else 0
++    deadline = time.monotonic() + timeout
++    delay = 0.5
++    while True:
++        try:
++            request = urllib.request.Request(_current_sample(url), headers={"X-Prime-R3": "1"})
++            with _opener.open(request, timeout=120) as response:
++                blob, manifest = msgspec.msgpack.decode(response.read())
++            break
++        except urllib.error.HTTPError:
++            raise
++        except (OSError, urllib.error.URLError):
++            if time.monotonic() >= deadline:
++                raise
++            time.sleep(delay)
++            delay = min(5, 2 * delay)
+     return _decoder.decode(blob), manifest
+
+
+diff --git a/src/prime_rl/utils/pathing.py b/src/prime_rl/utils/pathing.py
+index 86352da7..1bd76668 100644
+--- a/src/prime_rl/utils/pathing.py
++++ b/src/prime_rl/utils/pathing.py
+@@ -500,12 +500,12 @@ def prepare_run(config: BaseConfig, ckpt_output_dir: Path | None = None) -> None
+         ckpt_output_dir.mkdir(parents=True, exist_ok=True)
+
+
+-def clean_future_steps(output_dir: Path, resume_step: int) -> None:
++def clean_future_steps(output_dir: Path, resume_step: int, *, keep_batches: bool = False) -> None:
+     """Remove stale step artifacts past ``resume_step`` and broadcasts from it onward.
+
+     Pass ``resume_step=-1`` to wipe every step directory (fresh runs).
+     """
+     cleanup_rules = [
+-        (get_batch_dir(output_dir), lambda step: step > resume_step),
++        (get_batch_dir(output_dir), lambda step: not keep_batches and step > resume_step),
+         (get_broadcast_dir(output_dir), lambda step: step >= resume_step),
+     ]

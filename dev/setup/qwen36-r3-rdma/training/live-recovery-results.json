@@ -1,0 +1,53 @@
+{
+  "cpu_hosts": 2,
+  "host_a": [
+    "publisher",
+    "source",
+    "relay"
+  ],
+  "host_b": [
+    "two trainer ranks",
+    "target"
+  ],
+  "weight_relay": {
+    "protocol": {
+      "tcp": 7681247
+    },
+    "chunk_bytes": 131072,
+    "relay_bytes": 393216,
+    "fallback_bytes": 1686989,
+    "version2_bytes": 2080205,
+    "resumed_bytes": 655360,
+    "version3_bytes": 2079306,
+    "new_bytes": 1423946,
+    "replanned": 1,
+    "matching_delta_and_patch": "7b271c92fac66f617a708831c2b6cb50af7db5e6ffee59a04c5bc062b637df31"
+  },
+  "trainer_restart": {
+    "trainer_ranks": 2,
+    "trainer_restarts": 1,
+    "rollout_processes": 1,
+    "ckpt": 2,
+    "interrupted_after": 3,
+    "replayed_steps": [
+      3
+    ],
+    "batches_before_restore": [
+      4,
+      5
+    ],
+    "unique_inputs": 6,
+    "optimizer_equal": true,
+    "weight_sha256": "fd03faa3274019f5bf3f5948b3d0076cab9867523b016d64063b594eefabceb8",
+    "committed": 6
+  },
+  "expected_fault_exit_codes": {
+    "trainer_rank0": 73,
+    "relay": 42,
+    "partial_receiver": 43
+  },
+  "regressions": {
+    "r3p2p": 79,
+    "live_rollout_sparse_batch": 24
+  }
+}

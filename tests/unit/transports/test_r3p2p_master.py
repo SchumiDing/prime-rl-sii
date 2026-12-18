@@ -287,3 +287,88 @@ def test_master_top_p_candidates_and_r3_rollback(master, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_durable_capacity_and_disk_cost():
+    placement = Placement([Link("src", "train", 1, 1000), Link("src", "far", 3, 1000), Link("far", "train", 4, 1000)])
+    endpoint = ["localhost", 1234]
+    epoch = placement.dispatch("register", "src", site="src", capacity=4)
+    placement.dispatch("register", "other", site="far", capacity=4, relay=endpoint)
+
+    def fill(ms):
+        return placement.dispatch(
+            "cache",
+            "src",
+            epoch,
+            blocks=[[4, "train"]] * 3,
+            peers={"far": endpoint},
+            scratch=4,
+            disk_latency_ms=ms,
+            disk_mib_s=10,
+        )
+
+    ticket, sites = fill(5)
+    assert sites == ["src", None, None]
+    second, sites = fill(20)
+    assert sites == ["far", None, None]
+    assert placement.dispatch("stats", "src", epoch)["occupied"] == {"src": 4, "far": 4}
+    for token in (ticket, second):
+        placement.dispatch("release", "src", epoch, ticket=token)
+    assert not any(placement.dispatch("stats", "src", epoch)["used"].values())
+
+
+@pytest.mark.parametrize("remote_ms,expected", [(2, "far"), (30, "src")])
+def test_local_hdd_replacement_cost(remote_ms, expected):
+    mib = 1 << 20
+    p = Placement(
+        [Link("src", "train", 1, 10000), Link("src", "far", remote_ms, 10000), Link("far", "train", 1, 10000)]
+    )
+    ep = ["localhost", 1234]
+    epoch = p.dispatch("register", "src", site="src", capacity=mib)
+    p.dispatch("register", "other", site="far", capacity=mib, relay=ep)
+    costs = dict(peers={"far": ep}, scratch=mib, disk_latency_ms=1, disk_mib_s=100, local_hdd=True)
+    # 512 KiB stays protected. The incoming 512 KiB would displace a 256 KiB frame.
+    protected, _ = p.dispatch("cache", "src", epoch, blocks=[(mib // 2, "train")], **costs)
+    old, _ = p.dispatch("cache", "src", epoch, blocks=[(mib // 4, "train")], **costs)
+    ticket, (sites, replaced) = p.dispatch(
+        "cache", "src", epoch, blocks=[(mib // 2, "train")], victims=[[old, mib // 4, "train"]], **costs
+    )
+    assert sites == [expected]
+    assert replaced == ([0] if expected == "src" else [])
+    assert p.used["src"] == (mib if expected == "src" else 3 * mib // 4)
+    assert p.used["other"] == (0 if expected == "src" else mib // 2)
+    for lease in (old, protected, ticket):
+        p.dispatch("release", "src", epoch, ticket=lease)
+    assert not any(p.used.values()) and not p.leases
+
+
+def test_local_hdd_return_path_and_rollback():
+    p = Placement([Link("src", "train", 50, 1000), Link("src", "far", 12, 1000), Link("far", "train", 2, 1000)])
+    ep = ["localhost", 1234]
+    epoch = p.dispatch("register", "src", site="src", capacity=1)
+    p.dispatch("register", "relay", site="far", capacity=4, relay=ep)
+    opts = dict(peers={"far": ep}, scratch=4, disk_latency_ms=1, disk_mib_s=100)
+    # Shared reads bypass the 50 ms link. Local reads cannot.
+    _, shared = p.dispatch("cache", "src", epoch, blocks=[(4, "train")], **opts)
+    assert shared == [None]
+    with pytest.raises(ValueError, match="return link"):
+        p.dispatch("cache", "src", epoch, blocks=[(4, "train"), (1, "unknown")], local_hdd=True, **opts)
+    assert not any(p.used.values()) and not p.router.available
+    _, local = p.dispatch("cache", "src", epoch, blocks=[(4, "train"), (4, "train")], local_hdd=True, **opts)
+    assert local == ["far", None]
+
+
+def test_hdd_sender_slots_count_against_shared_site_capacity():
+    p = Placement([], site_bytes={"node": 16})
+    e = p.dispatch("register", "p", site="node", capacity=16, scratch=3)
+    p.dispatch("register", "q", site="node", capacity=16, scratch=3)
+    opts = dict(peers={}, scratch=3, disk_latency_ms=1, disk_mib_s=120, local_hdd=True)
+    ticket, plan = p.dispatch("cache", "p", e, blocks=[(10, "node"), (1, "node")], **opts)
+    assert plan == ["node", None]
+    with pytest.raises(BufferError):
+        p.dispatch("register", "r", site="node", capacity=16, scratch=1)
+    with pytest.raises(ValueError, match="victim"):
+        p.dispatch("cache", "q", e, blocks=[(1, "node")], victims=[(ticket, 10, "node")], **opts)
+    assert p.used["p"] == 10 and p.staging["node"] == 6
+    p.dispatch("release", "p", e, ticket=ticket)
+    assert not any(p.used.values())

@@ -7,6 +7,7 @@ available in its embedded interpreter. The data plane never passes through it.
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
 import socket
@@ -30,12 +31,13 @@ class Placement:
         self.relays = {}
         self.used = Counter()
         self.occupied = Counter()
+        self.staging = Counter()
         self.leases = {}
 
     def _free(self, pool):
         site, capacity = self.pools[pool]
         free = capacity - self.used[pool]
-        return min(free, self.limits[site] - self.occupied[site]) if site in self.limits else free
+        return min(free, self.limits[site] - self.occupied[site] - self.staging[site]) if site in self.limits else free
 
     def _charge(self, charges, pool, size):
         if type(size) is not int or size <= 0:
@@ -67,6 +69,114 @@ class Placement:
                 self._charge(charges, relays[hop], count)
             paths.append(path)
         return paths
+
+    def _cache(self, pool, charges, blocks, peers, scratch, disk_mib_s, disk_latency_ms, local_hdd=False, victims=None):
+        """Price each admission against remote placement and the displaced frames' next reads."""
+        if (
+            not all(map(math.isfinite, (disk_mib_s, disk_latency_ms)))
+            or disk_mib_s <= 0
+            or disk_latency_ms < 0
+            or scratch < 0
+        ):
+            raise ValueError("invalid disk or staging costs")
+        src = self.pools[pool][0]
+        relays = {s: p for s, (p, addr) in self.relays.items() if s != src and peers.get(s) == addr}
+        now = time.monotonic()
+        # Forecast contention within this request. A disk-only decision is not an I/O submission.
+        disk_free = now
+        available = self.router.available
+
+        def transfer(a, b, start, count):
+            if a == b:
+                return start, {}
+            edge = self.router.edges.get(a, {}).get(b)
+            if edge is None:
+                return math.inf, {}
+            free, eta = edge.finish(start, available.get((a, b), now), count)
+            return eta, {(a, b): free}
+
+        def disk_end(start, count):
+            return start + disk_latency_ms / 1000 + count / (disk_mib_s * 2**20)
+
+        def disk_read(start, count, dst):
+            end = disk_end(start, count)
+            return transfer(src, dst, end, count)[0] if local_hdd else end
+
+        # Only the owner can offer its unclaimed, write-through source pins.
+        # Validate the complete offer before modifying any leases.
+        offered = Counter()
+        options = []
+        for index, (ticket, size, dst) in enumerate(victims or ()):
+            if type(size) is not int or size <= 0:
+                raise ValueError("invalid victim size")
+            offered[ticket] += size
+            if offered[ticket] > self.leases.get((pool, ticket), {}).get(pool, 0):
+                raise ValueError("invalid victim charge")
+            penalty = disk_read(now, size, dst) - transfer(src, dst, now, size)[0]
+            options.append((max(0, penalty) / size, index))
+        # A bounded greedy cover avoids an integer solve under the master lock.
+        options.sort(reverse=True)
+        evicted = []
+        free = self._free(pool)
+        admitted = 0
+        sites = []
+        for size, dst in blocks:
+            if type(size) is not int or size <= 0:
+                raise ValueError("invalid frame size")
+            best = disk_read(disk_free, size, dst)
+            if local_hdd and not math.isfinite(best):
+                raise ValueError(f"missing local HDD return link from {src} to {dst}")
+            chosen, reservations = None, {}
+            for site, owner in relays.items():
+                if self._free(owner) < size or size > scratch:
+                    continue
+                arrival, first = transfer(src, site, now, size)
+                eta, second = transfer(site, dst, arrival, size)
+                if eta < best:
+                    chosen, best, reservations = site, eta, first | second
+
+            local, direct = transfer(src, dst, now, size)
+            if local <= best and math.isfinite(local):
+                # The synchronous write is common to every candidate. A demotion
+                # costs the extra read latency of the victim, never another write.
+                reclaimed, penalty, end = 0, 0.0, disk_free
+                proposed = []
+                if free < size:
+                    for _, index in reversed(options):
+                        _, count, target = victims[index]
+                        extra = disk_read(end, count, target) - transfer(src, target, now, count)[0]
+                        penalty += max(0, extra)
+                        if local + penalty >= best:
+                            break
+                        proposed.append(index)
+                        reclaimed += count
+                        end = disk_end(end, count)
+                        if free + reclaimed >= size:
+                            break
+                if free + reclaimed >= size and (not proposed or local + penalty < best):
+                    if proposed:
+                        del options[-len(proposed) :]
+                        evicted.extend(proposed)
+                        disk_free = end
+                    free += reclaimed - size
+                    admitted += size
+                    chosen, reservations = src, direct
+            if chosen is None:
+                if local_hdd:
+                    disk_free = disk_end(disk_free, size)
+            elif chosen != src:
+                self._charge(charges, relays[chosen], size)
+            available.update(reservations)
+            sites.append(chosen)
+
+        # Commit ownership transfers only after every route has been validated.
+        for i in evicted:
+            ticket, count, _ = victims[i]
+            self.leases[pool, ticket][pool] -= count
+            self._refund({pool: count})
+        if admitted:
+            self._charge(charges, pool, admitted)
+        return (sites, evicted) if victims is not None else sites
 
     def _read(self, pool, charges, ranges):
         dst = self.pools[pool][0]
@@ -115,22 +225,34 @@ class Placement:
                 site, capacity = args["site"], args["capacity"]
                 if pool in self.pools or type(capacity) is not int or capacity < 1:
                     raise ValueError("invalid or duplicate pool")
+                scratch = args.get("scratch", 0)
+                if type(scratch) is not int or scratch < 0:
+                    raise ValueError("invalid staging reservation")
+                if site in self.limits and scratch + self.staging[site] + self.occupied[site] > self.limits[site]:
+                    raise BufferError("no site capacity for staging")
                 if address := args.get("relay"):
                     if site in self.relays:
                         raise ValueError("duplicate relay")
                     self.relays[site] = (pool, address)
                 self.pools[pool] = (site, capacity)
+                if scratch:
+                    self.staging[site] += scratch
                 return self.epoch
             if epoch != self.epoch or pool not in self.pools:
                 raise ValueError("stale placement session")
             if op == "stats":
-                return dict(used=dict(self.used), occupied=dict(self.occupied), active=len(self.leases))
+                return dict(
+                    used=dict(self.used),
+                    occupied=dict(self.occupied),
+                    staging=dict(self.staging),
+                    active=len(self.leases),
+                )
             if op == "release":
                 charges = self.leases.pop((pool, args["ticket"]), None)
                 if charges is not None:
                     self._refund(charges)
                 return None
-            planner = {"write": self._write, "read": self._read, "broadcast": self._broadcast}[op]
+            planner = {"cache": self._cache, "write": self._write, "read": self._read, "broadcast": self._broadcast}[op]
             # One transaction per batch, including the virtual link queues.
             available = self.router.available.copy()
             charges = Counter()
@@ -146,13 +268,13 @@ class Placement:
 
 
 class Client:
-    def __init__(self, address, secret, site, capacity, relay=None):
+    def __init__(self, address, secret, site, capacity, relay=None, *, scratch=0):
         if len(secret) < 32:
             raise ValueError("use a fresh per-run placement secret")
         self.address, self.secret = tuple(address), secret
         self.pool = secrets.token_hex(16)
         self.epoch = None
-        self.epoch = self.call("register", site=site, capacity=capacity, relay=relay)
+        self.epoch = self.call("register", site=site, capacity=capacity, relay=relay, scratch=scratch)
 
     def call(self, op, **kwargs):
         nonce = secrets.token_hex(16)
