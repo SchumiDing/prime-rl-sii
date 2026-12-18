@@ -42,6 +42,7 @@ git -C "$runtime" apply --index "$here/patches/mooncake-traces.patch"
 git -C "$runtime" apply --index "$here/patches/mooncake-qos.patch"
 git -C "$runtime" apply --index "$here/patches/mooncake-recovery.patch"
 git -C "$runtime" apply --index "$here/patches/mooncake-rollout-ha.patch"
+git -C "$runtime" apply --index "$here/patches/mooncake-live-recovery.patch"
 dest=src/prime_rl/transports/r3p2p
 mkdir -p "$runtime/$dest"
 cp "$repository/$dest"/*.py "$runtime/$dest/"

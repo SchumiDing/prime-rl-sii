@@ -1,6 +1,7 @@
 # Recovering Mooncake replay after a restart
 
 See [Live rollout failover](ROLLOUT_HA.md) to keep the trainer running when an independent inference host leaves.
+See [independent trainer recovery](LIVE_RECOVERY.md) for automatic single-host trainer group restarts.
 
 Run [prepare.sh](prepare.sh) to assemble the training runtime. It applies
 [the recovery integration](patches/mooncake-recovery.patch) to the trainer,

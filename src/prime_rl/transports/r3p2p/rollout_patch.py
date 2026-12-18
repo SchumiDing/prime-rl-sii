@@ -266,6 +266,10 @@ def recovery_plan(source: Path, timeout=5.0):
             return None
         token = head["token"]
         dest = source / (".rejoin-" + token) / source.name
+        relay = os.getenv("PRL_WEIGHT_RELAY_CONFIG")
+        if relay and json.loads(Path(relay).read_text()).get("patch_dir"):
+            # Resolve the token on the trainer host. No GPFS copy of the patch.
+            return head["anchor"], str(dest)
         (source / ".want-patch").touch()
         deadline = time.monotonic() + timeout
         while not dest.is_dir():
@@ -286,8 +290,18 @@ def _worker(root, timeout):
     import select
 
     with (root / "owner.lock").open("a") as owner:
-        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        parent = os.getppid()
+        # The prior CPU process can still be draining the committed prefix
+        # when a failed trainer rank has already been replaced.
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not int(os.getenv("PRL_TRAINER_ATTEMPT", "0")) or time.monotonic() > deadline:
+                    raise
+                time.sleep(0.1)
+        parent = int(os.environ.get("PRL_PATCH_PARENT", os.getppid()))
         head = source = None
         buf = b""
         while True:
@@ -331,7 +345,13 @@ class PatchWriter:
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.session = uuid.uuid4().hex
         self.timeout = timeout
-        env = dict(os.environ, CUDA_VISIBLE_DEVICES="", OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
+        env = dict(
+            os.environ,
+            PRL_PATCH_PARENT=str(os.getpid()),
+            CUDA_VISIBLE_DEVICES="",
+            OMP_NUM_THREADS="1",
+            OPENBLAS_NUM_THREADS="1",
+        )
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "prime_rl.transports.r3p2p.rollout_patch", str(self.root), str(timeout)],
             stdin=subprocess.PIPE,

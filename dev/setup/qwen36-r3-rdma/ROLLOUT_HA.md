@@ -1,5 +1,7 @@
 # Live rollout failover
 
+See [independent recovery](LIVE_RECOVERY.md) for trainer retries and resumable Mooncake policy transfer.
+
 An independent inference host can disappear during generation. The trainer keeps
 its optimizer state, the environment keeps the tool session, and another current
 replica accepts the interrupted generation. A returning replica pulls the policy
