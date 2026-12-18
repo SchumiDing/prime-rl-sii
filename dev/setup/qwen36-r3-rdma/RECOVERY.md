@@ -1,5 +1,7 @@
 # Recovering Mooncake replay after a restart
 
+See [Live rollout failover](ROLLOUT_HA.md) to keep the trainer running when an independent inference host leaves.
+
 Run [prepare.sh](prepare.sh) to assemble the training runtime. It applies
 [the recovery integration](patches/mooncake-recovery.patch) to the trainer,
 orchestrator and env worker pool and copies [the transport](../../../src/prime_rl/transports/r3p2p/durable.py).
