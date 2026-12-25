@@ -1,0 +1,79 @@
+{
+  "hosts": 4,
+  "master_epochs": 4,
+  "cp": 4,
+  "pp": 2,
+  "samples": 3,
+  "tokens_per_sample": 65536,
+  "protocol": "tcp",
+  "storage": "Producer-local directory with modeled HDD costs",
+  "offload_read_mib_s": 20,
+  "offload_latency_ms": 12,
+  "source_mib": 2,
+  "staging_mib": 0.5,
+  "frames_and_bytes_for_first_sample": [
+    {
+      "generation": 0,
+      "recovery_s": 0.7488,
+      "pending": 3,
+      "r3_frames": {
+        "near": 2,
+        "far": 2,
+        "source": 5,
+        "disk": 7
+      },
+      "hdd_bytes": 3441517,
+      "transport_bytes": {
+        "far": 697594,
+        "source": 4992906,
+        "near": 675919
+      }
+    },
+    {
+      "generation": 1,
+      "recovery_s": 0.4272,
+      "pending": 3,
+      "r3_frames": {
+        "near": 2,
+        "far": 2,
+        "source": 5,
+        "disk": 7
+      },
+      "hdd_bytes": 3441517,
+      "transport_bytes": {
+        "far": 697594,
+        "source": 4992906,
+        "near": 675919
+      }
+    },
+    {
+      "generation": 2,
+      "recovery_s": 0.4549,
+      "pending": 3,
+      "r3_frames": {
+        "near": 2,
+        "far": 2,
+        "source": 5,
+        "disk": 7
+      },
+      "hdd_bytes": 3441517,
+      "transport_bytes": {
+        "far": 697594,
+        "source": 4992906,
+        "near": 675919
+      }
+    },
+    {
+      "generation": 3,
+      "recovery_s": 0.1638,
+      "pending": 0,
+      "r3_frames": {
+        "disk": 16
+      },
+      "hdd_bytes": 6366419,
+      "transport_bytes": {
+        "source": 6366419
+      }
+    }
+  ]
+}

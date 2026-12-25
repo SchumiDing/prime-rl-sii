@@ -1,0 +1,356 @@
+diff --git a/packages/prime-rl-configs/src/prime_rl/configs/rl.py b/packages/prime-rl-configs/src/prime_rl/configs/rl.py
+index 1e3d346..c756306 100644
+--- a/packages/prime-rl-configs/src/prime_rl/configs/rl.py
++++ b/packages/prime-rl-configs/src/prime_rl/configs/rl.py
+@@ -1,3 +1,4 @@
++import os
+ import uuid
+ import warnings
+ from pathlib import Path
+@@ -513,14 +514,23 @@ class RLConfig(BaseConfig):
+         are not supported yet."""
+         if self.weight_broadcast.type != "filesystem" or not self.weight_broadcast.pull:
+             return self
+-        if self.inference is None:
++        if gateway := os.getenv("PRL_ROLLOUT_GATEWAY_URL"):
++            if self.inference is not None:
++                raise ValueError("Start rollout replicas independently when using PRL_ROLLOUT_GATEWAY_URL")
++            if not (os.getenv("PRL_ROLLOUT_STATE_DIR") and os.getenv("PRL_ROLLOUT_PATCH_DIR")):
++                raise ValueError("Set both PRL_ROLLOUT_STATE_DIR and PRL_ROLLOUT_PATCH_DIR for rollout recovery")
++            if not self.weight_broadcast.delta or not self.trainer.rollout_transport.retain:
++                raise ValueError("Rollout recovery needs weight_broadcast.delta and rollout_transport.retain")
++            self.orchestrator.model.client.base_url = gateway.rstrip("/") + "/v1"
++            self.orchestrator.model.client.admin_base_url = None
++        elif self.inference is None:
+             raise ValueError(
+-                "weight_broadcast.pull needs inference servers launched by rl: they read the broadcast dir"
++                "weight_broadcast.pull needs inference servers launched by rl or PRL_ROLLOUT_GATEWAY_URL"
+             )
+         unsupported = {
+             "LoRA": self.trainer.model.lora is not None,
+             "disaggregated P/D (prefill and decode must switch versions together)": (
+-                self.inference.deployment.type == "disaggregated"
++                self.inference is not None and self.inference.deployment.type == "disaggregated"
+             ),
+             "draft swaps (orchestrator.speculative_decoding)": self.orchestrator.speculative_decoding is not None,
+             "rollout checkpoints (their consistency point is the orchestrator's weight update)": (
+diff --git a/src/prime_rl/inference/vllm/worker/filesystem.py b/src/prime_rl/inference/vllm/worker/filesystem.py
+index f0ba7cb..537087b 100644
+--- a/src/prime_rl/inference/vllm/worker/filesystem.py
++++ b/src/prime_rl/inference/vllm/worker/filesystem.py
+@@ -225,6 +225,15 @@ class FileSystemWeightUpdateWorker(WeightRPCMixin, Worker):
+         else:
+             # Load the latest complete anchor at or before ``step_dir`` (or the boot checkpoint, for a chain from the
+             # run's first broadcast) and replay the deltas since
++            # After a failed apply (weight_step == -1), retry from the original chain.
++            if self.weight_step != -1 and (step_dir / ".rejoin.json").exists() and not anchor_complete(step_dir):
++                from prime_rl.transports.r3p2p.rollout_patch import recovery_plan
++
++                compacted = recovery_plan(step_dir)
++                if compacted is not None:
++                    anchor, patch = compacted
++                    plan.update(load=anchor, deltas=[patch], full_verify=True)
++                    return plan
+             chain, source = [], step_dir
+             while not anchor_complete(source):
+                 source_base = read_manifest(source)["base_step"]
+diff --git a/src/prime_rl/orchestrator/dispatcher.py b/src/prime_rl/orchestrator/dispatcher.py
+index 985ea93..5444693 100644
+--- a/src/prime_rl/orchestrator/dispatcher.py
++++ b/src/prime_rl/orchestrator/dispatcher.py
+@@ -32,6 +32,7 @@ from __future__ import annotations
+
+ import asyncio
+ import dataclasses
++import os
+ import time
+ import traceback
+ import uuid
+@@ -39,6 +40,7 @@ from collections import defaultdict, deque
+ from collections.abc import Callable, Iterable
+ from dataclasses import dataclass, field
+ from enum import Enum, auto
++from pathlib import Path
+ from typing import Any, Literal
+
+ import verifiers.v1 as vf
+@@ -658,6 +660,20 @@ class Dispatcher:
+
+         async def run_episode() -> EpisodeHead:
+             episode = None
++            state = None
++            if live_sourced and (root := os.getenv("PRL_ROLLOUT_STATE_DIR")):
++                from prime_rl.transports.r3p2p.rollout_gateway import record_episode
++
++                state = Path(root) / "episodes" / (meta.dispatch_id + ".msgpack")
++                await record_episode(
++                    state,
++                    dict(
++                        dispatch_id=meta.dispatch_id, group=str(group_id), env=group.env_name, model=model_name,
++                        task=group.task.data.model_dump(mode="json"), sampling=sampling.model_dump(mode="json"),
++                        run=run.model_dump(mode="json"), cache_salt=cache_salt,
++                        restore=str(restore.path) if restore is not None else None,
++                    ),
++                )
+             try:
+                 episode = await env.run(
+                     client=client,
+@@ -676,6 +692,8 @@ class Dispatcher:
+                 session_ids.update(trace.id for trace in episode.traces)
+                 return episode
+             finally:
++                if state is not None:
++                    state.unlink(missing_ok=True)
+                 cleanup = asyncio.create_task(clients.finish_sessions(sorted(session_ids)))
+                 try:
+                     await asyncio.shield(cleanup)
+diff --git a/src/prime_rl/orchestrator/orchestrator.py b/src/prime_rl/orchestrator/orchestrator.py
+index c967b4a..daacc45 100644
+--- a/src/prime_rl/orchestrator/orchestrator.py
++++ b/src/prime_rl/orchestrator/orchestrator.py
+@@ -262,15 +262,28 @@ class Orchestrator:
+         # references are external endpoints — each env's Algorithm builds its
+         # own pools in ``setup()`` below.
+         get_logger().info(f"Initializing policy inference pool ({config.model})")
++        policy_client = config.model.client
++        roles = config.inference_metrics_roles
++        if gateway := os.getenv("PRL_ROLLOUT_GATEWAY_URL"):
++            if not getattr(config.weight_broadcast, "pull", False) or config.speculative_decoding is not None:
++                raise ValueError("The rollout gateway requires independent pull replicas without draft swaps")
++            if policy_client.dynamo is not None and policy_client.dynamo.enabled:
++                raise ValueError("Use independent replicas without Dynamo discovery for the rollout gateway")
++            if not os.getenv("PRL_ROLLOUT_STATE_DIR"):
++                raise ValueError("Configure PRL_ROLLOUT_STATE_DIR on the orchestrator")
++            policy_client = policy_client.model_copy(
++                update={"base_url": gateway.rstrip("/") + "/v1", "admin_base_url": None}
++            )
++            roles = None
+         self.clients = InferenceClient(
+-            config.model.client,
++            policy_client,
+             model_name=config.model.name,
+             train_client_type="renderer",
+             eval_client_type="openai_chat_completions",
+             renderer_config=config.renderer,
+         )
+         self.admin_plane = setup_admin_plane(
+-            config.model.client, config.model.name, roles=config.inference_metrics_roles
++            policy_client, config.model.name, roles=roles
+         )
+         if config.speculative_decoding is not None:
+             # A draft restored from live updates loads with the startup policy.
+@@ -454,7 +467,7 @@ class Orchestrator:
+         # metrics fan out to every registered monitor when collection is on.
+         self.inference_metrics = InferenceMetricsCollector(
+             self.admin_plane.clients,
+-            roles=config.inference_metrics_roles,
++            roles=None if os.getenv("PRL_ROLLOUT_GATEWAY_URL") else config.inference_metrics_roles,
+             on_load=self.concurrency.observe,
+             log_metrics=config.collect_inference_metrics,
+         )
+diff --git a/src/prime_rl/trainer/ckpt.py b/src/prime_rl/trainer/ckpt.py
+index 746a333..0b784ad 100644
+--- a/src/prime_rl/trainer/ckpt.py
++++ b/src/prime_rl/trainer/ckpt.py
+@@ -801,7 +801,7 @@ class CheckpointManager:
+         )
+         self._register(pending.step)
+
+-    def maybe_clean(self) -> None:
++    def maybe_clean(self, *, protect_from: int | None = None) -> None:
+         """Deletes past checkpoints based on keep_last and keep_interval policies. No-op if both are None."""
+         if self.config.keep_last is None and self.config.keep_interval is None:
+             return
+@@ -811,6 +811,9 @@ class CheckpointManager:
+
+         steps_to_keep = kept_ckpt_steps(self.ckpt_steps, self.config.keep_last, self.config.keep_interval)
+
++        if protect_from is not None:
++            steps_to_keep.update(step for step in self.ckpt_steps if step >= protect_from)
++
+         # Delete steps not in steps_to_keep (only master rank deletes to avoid race condition)
+         ckpt_steps_to_delete = [step for step in self.ckpt_steps if step not in steps_to_keep]
+         if self.world.is_master:
+diff --git a/src/prime_rl/trainer/rl/train.py b/src/prime_rl/trainer/rl/train.py
+index c07c9f8..0d54493 100644
+--- a/src/prime_rl/trainer/rl/train.py
++++ b/src/prime_rl/trainer/rl/train.py
+@@ -298,6 +298,16 @@ def train(config: TrainerConfig):
+         if isinstance(weight_sender, SparseFileSystemWeightSender):
+             weight_sender.diff_in_optimizer(optimizer)
+
++    rollout_ha = bool(os.getenv("PRL_ROLLOUT_PATCH_DIR"))
++    if rollout_ha and (
++        not isinstance(weight_sender, SparseFileSystemWeightSender)
++        or weight_sender.acknowledged
++        or os.getenv("PRL_SYNC_RECEIPTS")
++        or not config.rollout_transport.retain
++    ):
++        raise ValueError("Rollout recovery needs retained batches and independent sparse filesystem pull replicas")
++    patch_writer = weight_sender.patch_writer if rollout_ha else None
++
+     if parallel_dims.cp_enabled:
+         setup_context_parallel(model, config.model, parallel_dims)
+
+@@ -711,6 +721,11 @@ def train(config: TrainerConfig):
+         paused = step_action == "pause"
+         is_last_step = is_last_step or paused
+
++        periodic_save = bool(config.ckpt and config.ckpt.interval) and progress.step % config.ckpt.interval == 0
++        if rollout_ha and (
++            periodic_save or step_action == "checkpoint" or (is_last_step and (config.ckpt or step_action))
++        ):
++            weight_sender.rollout_checkpoints.add(progress.step)
+         logger.debug(f"Starting training step {progress.step}")
+         step_start_time = time.perf_counter()
+
+@@ -875,9 +890,8 @@ def train(config: TrainerConfig):
+                 dataloader.release_payloads()
+
+         # Checkpoint the step we just finished (model = policy v{progress.step}).
+-        is_ckpt_step = bool(config.ckpt and config.ckpt.interval) and progress.step % config.ckpt.interval == 0
+         # The last step is written once after the loop (final ckpt), so skip it here.
+-        if (is_ckpt_step or step_action == "checkpoint") and not is_last_step:
++        if (periodic_save or step_action == "checkpoint") and not is_last_step:
+             logger.info(f"Saving checkpoint at step {progress.step}")
+             save_ckpt_start_time = time.perf_counter()
+             if world.is_master and not config.data.fake and dataloader.durable:
+@@ -886,12 +900,14 @@ def train(config: TrainerConfig):
+             if step_action == "checkpoint" or config.rollout_transport.retain:
+                 # The action and the release of retained rollouts both need the checkpoint on storage
+                 ckpt_manager.wait()
++            if patch_writer and progress.step > published:
++                patch_writer.checkpoint(weight_sender.step_dir(progress.step), ckpt_manager.get_ckpt_path(progress.step).parent)
+             dataloader.commit(progress.step, release=is_data_master)
+             if step_action == "checkpoint":
+                 controller.mark_saved(progress.step)
+             save_ckpt_time = time.perf_counter() - save_ckpt_start_time
+
+-            ckpt_manager.maybe_clean()
++            ckpt_manager.maybe_clean(protect_from=patch_writer.watermark() if patch_writer else None)
+         else:
+             save_ckpt_time = 0
+
+@@ -1015,17 +1031,21 @@ def train(config: TrainerConfig):
+             dataloader.receiver.log.ensure_progress(progress.step, ckpt_dir)
+         ckpt_manager.save(progress.step, model, [optimizer], progress)
+         ckpt_manager.wait()
++        if patch_writer and progress.step > published:
++            patch_writer.checkpoint(weight_sender.step_dir(progress.step), ckpt_manager.get_ckpt_path(progress.step).parent)
+         dataloader.commit(progress.step, release=is_data_master)
+         if step_action is not None:
+             controller.mark_saved(progress.step)
+         if not paused:
+-            ckpt_manager.maybe_clean()
++            ckpt_manager.maybe_clean(protect_from=patch_writer.watermark() if patch_writer else None)
+
+     if gradient_manager is not None:
+         gradient_manager.close()
+     micro_batch_workers.close()
+     if weight_sender is not None:
+         weight_sender.close()
++        if patch_writer and not paused:
++            ckpt_manager.maybe_clean(protect_from=patch_writer.watermark())
+
+     logger.info(f"Peak memory: {max_peak_memory:.1f} GiB")
+     logger.success(f"RL trainer {'paused' if paused else 'finished'} at step {progress.step}")
+diff --git a/src/prime_rl/transports/weights/filesystem.py b/src/prime_rl/transports/weights/filesystem.py
+index fd5426e..007e913 100644
+--- a/src/prime_rl/transports/weights/filesystem.py
++++ b/src/prime_rl/transports/weights/filesystem.py
+@@ -9,7 +9,6 @@ from torch.distributed.tensor import DTensor
+ from prime_rl.configs.shared import FileSystemWeightBroadcastConfig
+ from prime_rl.configs.trainer import LoRAConfig
+ from prime_rl.orchestrator.clients import load_lora_adapter
+-from prime_rl.trainer.lora import get_lora_state, save_lora_config
+ from prime_rl.transports.weights.base import (
+     FINISHED_MARKER,
+     RECEIVER_READY_MARKER,
+@@ -43,6 +42,8 @@ class FileSystemWeightSender(WeightSender):
+
+     def _broadcast(self, model: nn.Module, step: int, step_dir: Path) -> None:
+         if self.lora_config is not None:
++            from prime_rl.trainer.lora import get_lora_state, save_lora_config
++
+             # All ranks must participate in DTensor gathering, but only master saves
+             state_dict = get_lora_state().adapter_state_dict()
+             for key, value in state_dict.items():
+diff --git a/src/prime_rl/transports/weights/sparse.py b/src/prime_rl/transports/weights/sparse.py
+index c8d505f..630d8a1 100644
+--- a/src/prime_rl/transports/weights/sparse.py
++++ b/src/prime_rl/transports/weights/sparse.py
+@@ -1,4 +1,5 @@
+ import json
++import os
+ import queue
+ import shutil
+ import threading
+@@ -20,7 +21,6 @@ from torch.distributed.tensor import DTensor
+ from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
+
+ from prime_rl.configs.shared import DeltaWeightBroadcastConfig
+-from prime_rl.trainer.models.fusions import get_model_packed_parameters, join_module_path
+ from prime_rl.transports.weights.base import WeightSender
+ from prime_rl.transports.weights.sparse_kernels import Pieces, build_pieces, count_changes, write_changes
+ from prime_rl.utils.logger import get_logger
+@@ -53,6 +53,8 @@ if TYPE_CHECKING:
+ def trainer_tensors(model: nn.Module) -> dict[str, torch.Tensor]:
+     """The model's state-dict entries without running its state-dict hooks (no collectives). A packed parameter
+     (``fusions``) whose packing dimension is sharded stays packed: its checkpoint entries would be gathered copies."""
++    from prime_rl.trainer.models.fusions import get_model_packed_parameters, join_module_path
++
+     tensors = dict(model.named_parameters(remove_duplicate=False))
+     for name, module in model.named_modules(remove_duplicate=False):
+         for buffer_name, buffer in module.named_buffers(recurse=False):
+@@ -106,6 +108,8 @@ class SparseDeltaEncoder:
+     REGION = 1 << 24
+
+     def __init__(self, model: nn.Module):
++        from prime_rl.trainer.models.fusions import get_model_packed_parameters
++
+         keep_in_fp32 = getattr(model, "keep_in_fp32_for_weight_transfer", None)
+         self.wire_dtypes: dict[str, torch.dtype] = {}
+         self.key_fqn: dict[str, str] = {}
+@@ -1040,6 +1044,12 @@ class SparseFileSystemWeightSender(WeightSender):
+     def __init__(self, output_dir: Path, timeout: int, config: DeltaWeightBroadcastConfig):
+         super().__init__(output_dir, timeout)
+         self.config = config
++        self.rollout_checkpoints: set[int] = set()
++        self.patch_writer = None
++        if self.world.is_master and (root := os.getenv("PRL_ROLLOUT_PATCH_DIR")):
++            from prime_rl.transports.r3p2p.rollout_patch import PatchWriter
++
++            self.patch_writer = PatchWriter(root, timeout)
+         self.encoder: SparseDeltaEncoder | None = None
+         self.last_step: int | None = None
+         # The anchor the master keeps every broadcast since (``_clean``), and the latest complete anchor as of the
+@@ -1101,7 +1111,7 @@ class SparseFileSystemWeightSender(WeightSender):
+         """Collect v{step}'s delta, and its anchor slices at anchor steps, in the coming optimizer step."""
+         encoder = self.encoder
+         anchor = None
+-        if step % self.config.interval == 0:
++        if step % self.config.interval == 0 or step in self.rollout_checkpoints:
+             # Written next to the step dir, which the broadcast handshake recreates, and moved in once complete
+             anchor = AnchorWriter(encoder.anchor_slices(), self.step_dir(step), self.world.rank)
+         # Parts written during the step go next to the step dir too, and are moved in when it is published
+@@ -1134,6 +1144,8 @@ class SparseFileSystemWeightSender(WeightSender):
+     def close(self) -> None:
+         for pool in (self.encodes, self.writes, self.anchors):
+             pool.shutdown(wait=True)
++        if self.patch_writer:
++            self.patch_writer.close()
+         self._raise_errors()
+
+     def _raise_errors(self) -> None:
+@@ -1345,4 +1357,10 @@ class SparseFileSystemWeightSender(WeightSender):
+
+     def _clean(self, step: int) -> None:
+         # Engines replay from the last anchor, so keep everything since it
+-        super()._clean(step if self.anchor_step is None else min(step, self.anchor_step + 1))
++        keep = step if self.anchor_step is None else min(step, self.anchor_step + 1)
++        if self.patch_writer:
++            self.patch_writer.publish(self.step_dir(step), step in self.rollout_checkpoints)
++            # Neither the background merge nor a lagging reader may lose its base.
++            keep = min(keep, self.patch_writer.watermark() + 1)
++            self.rollout_checkpoints.discard(step)
++        super()._clean(keep)

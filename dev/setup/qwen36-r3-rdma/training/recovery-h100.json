@@ -1,0 +1,242 @@
+{
+  "master_epochs": 4,
+  "rank_input_matches": 40,
+  "rank_model_and_optimizer_matches": 32,
+  "max_abs_loss_error": 0.0,
+  "phases": [
+    {
+      "charged": 0,
+      "pending": [],
+      "phase": 0,
+      "startup_s": 0.04022239986807108,
+      "steps": [
+        1,
+        2,
+        3
+      ],
+      "details": [
+        {
+          "step": 1,
+          "rank_sha256": {
+            "input": "beb77ac274a9f06addd6c797891e1f7a05c6ea3ef180e3f8c3d33d6b24dc9c3b",
+            "parameters": "c1b6bffbbfa218b22d58cf6cd750ac5888baec61246f3e0c27570ad807eedc7d",
+            "adamw": "1f1003ab57b37545df0ac7583882d04a4082b8c19f12557f1209ea6092c6f201"
+          },
+          "frames": {
+            "disk": 9,
+            "relay": 3,
+            "source": 4
+          },
+          "trained": true,
+          "mean_loss": 0.13255628384649754,
+          "pending": [
+            "2",
+            "3"
+          ],
+          "read_bytes": {
+            "disk": 12511045,
+            "relay": 2199789,
+            "source": 4718054
+          }
+        },
+        {
+          "step": 2,
+          "rank_sha256": {
+            "input": "28b53acc6e5e902d221c8e1ee65c6bda871ff9d1d371ac4017c3331dffedfad2",
+            "parameters": "79b2f7dffbd7cadba74565697ecd4dc6ffe6b82db025749335152ac51a4f3fd6",
+            "adamw": "af25e0a1840d125763b06f8792e43061ff14e4aa8b431bc5a89985fa436629c6"
+          },
+          "frames": {
+            "disk": 9,
+            "relay": 3,
+            "source": 4
+          },
+          "trained": true,
+          "mean_loss": 0.12541515100747347,
+          "pending": [
+            "2",
+            "3"
+          ],
+          "read_bytes": {
+            "disk": 12511054,
+            "relay": 2199098,
+            "source": 4718191
+          }
+        },
+        {
+          "step": 3,
+          "rank_sha256": {
+            "input": "af3500f326fad08945091ce8805f7c2dd2c2e8e426be8a347bad6f26bdabc674",
+            "parameters": "8d6aa0e1d73348c8616c7bc1d4b1c781ec7ceb2574117a69283b4d7c57f9886e",
+            "adamw": "eb1889dd698990e9620e7a27724ca2fe8976103063161c839e15e258521b329e"
+          },
+          "frames": {
+            "disk": 9,
+            "relay": 3,
+            "source": 4
+          },
+          "trained": true,
+          "mean_loss": 0.11992079298943281,
+          "pending": [],
+          "read_bytes": {
+            "disk": 12511809,
+            "relay": 2199633,
+            "source": 4717436
+          }
+        }
+      ]
+    },
+    {
+      "charged": 5240828,
+      "pending": [
+        "2",
+        "3"
+      ],
+      "phase": 1,
+      "startup_s": 0.10391902993433177,
+      "steps": [
+        1,
+        2
+      ],
+      "details": [
+        {
+          "step": 1,
+          "rank_sha256": {
+            "input": "beb77ac274a9f06addd6c797891e1f7a05c6ea3ef180e3f8c3d33d6b24dc9c3b",
+            "parameters": "c1b6bffbbfa218b22d58cf6cd750ac5888baec61246f3e0c27570ad807eedc7d",
+            "adamw": "1f1003ab57b37545df0ac7583882d04a4082b8c19f12557f1209ea6092c6f201"
+          },
+          "frames": {
+            "disk": 9,
+            "relay": 3,
+            "source": 4
+          },
+          "trained": true,
+          "mean_loss": 0.13255628384649754,
+          "pending": [
+            "2",
+            "3"
+          ],
+          "read_bytes": {
+            "disk": 12511045,
+            "relay": 2199789,
+            "source": 4718054
+          }
+        },
+        {
+          "step": 2,
+          "rank_sha256": {
+            "input": "28b53acc6e5e902d221c8e1ee65c6bda871ff9d1d371ac4017c3331dffedfad2"
+          },
+          "frames": {
+            "disk": 9,
+            "relay": 3,
+            "source": 4
+          },
+          "trained": false,
+          "mean_loss": null,
+          "pending": [
+            "2",
+            "3"
+          ],
+          "read_bytes": {
+            "disk": 12511054,
+            "relay": 2199098,
+            "source": 4718191
+          }
+        }
+      ]
+    },
+    {
+      "charged": 5240828,
+      "pending": [
+        "2",
+        "3"
+      ],
+      "phase": 2,
+      "startup_s": 0.10720030590891838,
+      "steps": [
+        2
+      ],
+      "details": [
+        {
+          "step": 2,
+          "rank_sha256": {
+            "input": "28b53acc6e5e902d221c8e1ee65c6bda871ff9d1d371ac4017c3331dffedfad2",
+            "parameters": "79b2f7dffbd7cadba74565697ecd4dc6ffe6b82db025749335152ac51a4f3fd6",
+            "adamw": "af25e0a1840d125763b06f8792e43061ff14e4aa8b431bc5a89985fa436629c6"
+          },
+          "frames": {
+            "disk": 9,
+            "relay": 3,
+            "source": 4
+          },
+          "trained": true,
+          "mean_loss": 0.12541515100747347,
+          "pending": [
+            "2",
+            "3"
+          ],
+          "read_bytes": {
+            "disk": 12511054,
+            "relay": 2199098,
+            "source": 4718191
+          }
+        }
+      ]
+    },
+    {
+      "charged": 0,
+      "pending": [],
+      "phase": 3,
+      "startup_s": 0.09130057785660028,
+      "steps": [
+        2,
+        3
+      ],
+      "details": [
+        {
+          "step": 2,
+          "rank_sha256": {
+            "input": "28b53acc6e5e902d221c8e1ee65c6bda871ff9d1d371ac4017c3331dffedfad2",
+            "parameters": "79b2f7dffbd7cadba74565697ecd4dc6ffe6b82db025749335152ac51a4f3fd6",
+            "adamw": "af25e0a1840d125763b06f8792e43061ff14e4aa8b431bc5a89985fa436629c6"
+          },
+          "frames": {
+            "disk": 16
+          },
+          "trained": true,
+          "mean_loss": 0.12541515100747347,
+          "pending": [
+            "2",
+            "3"
+          ],
+          "read_bytes": {
+            "disk": 19428343
+          }
+        },
+        {
+          "step": 3,
+          "rank_sha256": {
+            "input": "af3500f326fad08945091ce8805f7c2dd2c2e8e426be8a347bad6f26bdabc674",
+            "parameters": "8d6aa0e1d73348c8616c7bc1d4b1c781ec7ceb2574117a69283b4d7c57f9886e",
+            "adamw": "eb1889dd698990e9620e7a27724ca2fe8976103063161c839e15e258521b329e"
+          },
+          "frames": {
+            "disk": 9,
+            "relay": 3,
+            "source": 4
+          },
+          "trained": true,
+          "mean_loss": 0.11992079298943281,
+          "pending": [],
+          "read_bytes": {
+            "disk": 12511809,
+            "relay": 2199633,
+            "source": 4717436
+          }
+        }
+      ]
+    }
+  ]
+}

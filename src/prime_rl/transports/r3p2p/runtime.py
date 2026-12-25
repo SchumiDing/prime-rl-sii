@@ -27,7 +27,11 @@ from .transport import Pool, Publisher, Region, blocks, relay, select
 
 
 def config():
-    return json.loads(Path(os.environ["PRL_R3_CONFIG"]).read_text())
+    cfg = json.loads(Path(os.environ["PRL_R3_CONFIG"]).read_text())
+    for field in ("offload_path", "offload_rank", "offload_local_path", "secret_file"):
+        if value := os.getenv("PRL_R3_" + field.upper()):
+            cfg[field] = value
+    return cfg
 
 
 def new_pool(cfg, *, staging=False, publishing=False):
@@ -45,9 +49,34 @@ def new_pool(cfg, *, staging=False, publishing=False):
         peer_protocols=cfg.get("peer_protocols"),
         preallocate_source=(publishing or staging) and cfg.get("preallocate_source", False),
     )
+    pool.offload_on_evict = cfg.get("offload_on_evict", False)
+    if cfg.get("offload_local_path") and not cfg.get("offload_path"):
+        raise ValueError("local HDD needs a shared offload_path for metadata")
+    if cfg.get("offload_path"):
+        if pool.offload_on_evict is not False:
+            raise ValueError("durable replay requires offload_on_evict=false")
+        path = Path(cfg["offload_path"])
+        if not path.is_absolute():
+            raise ValueError("offload_path must be an absolute, shared run directory")
+        pool.offload_path = path.resolve()
+        if cfg.get("secret_file"):
+            pool.disk_secret = Path(cfg["secret_file"]).read_bytes()
+        if cfg.get("offload_local_path") and len(pool.disk_secret) < 32:
+            raise ValueError("local HDD needs a shared 32-byte secret_file")
+        if publishing and (cfg.get("peers") or cfg.get("offload_local_path")):
+            pool.staging_bytes = int(cfg.get("offload_staging_mib", min(64, pool.capacity / (4 << 20))) * (1 << 20))
+            if not 0 < pool.staging_bytes < pool.capacity:
+                raise ValueError("reserve a positive sender slot smaller than the segment")
     if cfg.get("master"):
         endpoint = cfg["peers"][pool.site] if staging else None
-        pool.master = Client(cfg["master"], secret(cfg), pool.site, pool.capacity, endpoint)
+        pool.master = Client(
+            cfg["master"],
+            secret(cfg),
+            pool.site,
+            pool.capacity - pool.staging_bytes,
+            endpoint,
+            scratch=pool.staging_bytes,
+        )
     return pool
 
 
@@ -244,43 +273,47 @@ class Writer:
         for pin in pins.values():
             self.publisher.release(*pin)
 
-    def local_tensor(self, entry, key, meta):
-        data = self.publisher.pool.live[entry[0][key][0]]
+    def local_tensor(self, entry, key, meta, live=None):
+        if live is None:
+            live = self.publisher.pool.live
+        data = live[entry[0][key][0]]
         return tensors.read_tensor(meta, [(0, meta["tokens"])], lambda *_: data, decode_frame)
 
-    def restore_columns(self, body, entry):
+    def restore_columns(self, body, entry, live=None):
         updates = {}
         for key, meta in entry[1].get("columns", {}).items():
-            updates.update(tensors.unpack_columns(self.local_tensor(entry, key, meta), meta["names"]))
+            updates.update(tensors.unpack_columns(self.local_tensor(entry, key, meta, live), meta["names"]))
         return msgspec.structs.replace(body, **updates)
 
-    def restore(self, body, entry):
+    def restore(self, body, entry, live=None):
         from prime_rl.transports.batch.types import RoutedExperts
 
         pins, manifest = entry
-        fields = {name: self.publisher.pool.live[pins[name][0]] for name in manifest["fields"]}
-        body = self.restore_columns(restore_fields(body, fields), entry)
+        if live is None:
+            live = self.publisher.pool.live
+        fields = {name: live[pins[name][0]] for name in manifest["fields"]}
+        body = self.restore_columns(restore_fields(body, fields), entry, live)
         if "mm_refs" in manifest:
-            mm = self.local_tensor(entry, "mm_refs", manifest["mm_refs"])
+            mm = self.local_tensor(entry, "mm_refs", manifest["mm_refs"], live)
             body = msgspec.structs.replace(body, mm_refs=msgspec.msgpack.decode(mm.raw, type=MMRefs))
         if "tensors" in manifest:
             restored = {
-                name: self.local_tensor(entry, "trace:" + name, meta) for name, meta in manifest["tensors"].items()
+                name: self.local_tensor(entry, "trace:" + name, meta, live)
+                for name, meta in manifest["tensors"].items()
             }
             body = msgspec.structs.replace(body, trace_tensors=restored)
         if "support" in manifest:
             n = manifest["support"]["tokens"]
-            raw = self.publisher.pool.live[pins["sampler_support"][0]]
+            raw = live[pins["sampler_support"][0]]
             support = read_support([n], 0, [manifest], [(0, n)], lambda *_: raw, decode_frame)
             body = msgspec.structs.replace(body, sampler_support=support)
         if "routed_experts" in pins:
-            routes = RoutedExperts(*self._routes(pins["routed_experts"][0], manifest))
+            routes = RoutedExperts(*self._routes(live[pins["routed_experts"][0]], manifest))
             body = msgspec.structs.replace(body, routed_experts=routes)
         return body
 
-    def _routes(self, key, manifest):
+    def _routes(self, data, manifest):
         layout = Layout(**manifest["layout"])
-        data = self.publisher.pool.live[key]
         if manifest.get("compression") == "zstd":
             frames = []
             cursor = 0

@@ -1,0 +1,17 @@
+{
+  "independent_server_exits": 2,
+  "returned_replica_served_step": 5,
+  "pull_receiver_versions": 6,
+  "master_epoch_unchanged": true,
+  "trainer_processes": 1,
+  "updates": 5,
+  "replayed_requests": 2,
+  "survivor_steps": 4,
+  "stale_excluded": true,
+  "checkpoint": 2,
+  "rejoin": 4,
+  "compacted_bytes": 16163,
+  "matching_weights": "dcc9071c95de2f15fc0f1fbea2d439fd33aaf6b2aa2c4ff80bd83740fadf4206",
+  "committed_base": 5,
+  "remaining_patch_bytes": 0
+}
