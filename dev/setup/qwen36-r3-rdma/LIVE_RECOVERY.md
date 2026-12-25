@@ -1,6 +1,8 @@
 # Recover a trainer group or a policy transfer independently
 
 Start with [durable replay](RECOVERY.md) and the [independent replica deployment](ROLLOUT_HA.md).
+For a proposed protocol that also restores unfinished sandbox sessions and trace prefixes, see [rollout replay](ROLLOUT_REPLAY.md).
+
 Run [prepare.sh](prepare.sh) for all roles. It applies the
 [training and vLLM integration](patches/mooncake-live-recovery.patch).
 The two features below are opt-in and can run together.
